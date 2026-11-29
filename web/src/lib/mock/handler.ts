@@ -1616,6 +1616,7 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
   if (path === "/workspace/list") return D.workspaceList(q.get("path") ?? "");
   if (seg[0] === "tasks" && seg[2] === "log-files" && m === "GET") return { files: [] };
   if (seg[0] === "tasks" && seg[2] === "live-agents" && m === "GET") return { agents: [] };
+  if (seg[0] === "tasks" && seg[2] === "ctf-review" && m === "GET") return [];
   if (path === "/workspace/read") return D.workspaceRead(q.get("path") ?? "");
 
   // ── stats ──

@@ -321,7 +321,8 @@ func workerSystem(proxyAddr, caCert, dataDir, runDir string) string {
 	// caCert is present only when the recording MITM is on, which is exactly when
 	// the traffic_* tools are registered — so it gates the traffic-tool note.
 	// Optional finding guidance is added for every role after tool resolution.
-	return body + untrustedContentTail(body) + workerTrafficBlock(caCert != "") + workerArtifactSpec(runDir)
+	return body + untrustedContentTail(body) + workerTrafficBlock(caCert != "") + workerArtifactSpec(runDir) +
+		"\nFor CTF challenges, use list_challenge_records and record_challenge to persist supplied and derived files, provided instances, each meaningful attempt, its evidence and fact, and flag candidates. Record artifact paths as absolute paths inside this task's workspace or paths relative to its root, so the UI can preview the file. Link the chain with parent_id, link attempts to a challenge asset and the assigned intent, and cite activity_id when an execution entry exists so the UI can show the full execution output (including complete HTTP request/response text when captured). A format match is only a candidate; do not auto-submit. The legacy insert_assets and record_fact tools remain useful for Web assets and conclusions.\n"
 }
 
 // renderIntentTask formats the claimed intent for the worker's launch USER message:
@@ -433,7 +434,9 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	// This intent's dedicated work dir <workDir>/tasks/<taskID>/i<intentID> is created
 	// by the engine first.
 	ctfName, err := ts.TaskCTFName()
-	if err != nil { return "", WriteCounts{}, err }
+	if err != nil {
+		return "", WriteCounts{}, err
+	}
 	runDir := ensureRunDir(w.workDir, taskID, intent.ID, ctfName)
 	// The run-wide intent is not the current tool action. Do not forward it or
 	// inherit a parent run's background into the action reviewer.

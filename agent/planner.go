@@ -448,7 +448,8 @@ No duplicates, no padding; but when the goal is unmet and there are uncovered, d
 
 func plannerSystem(goal, dataDir, workDir string) string {
 	body := renderSystem("planner", plannerDefaultTmpl, PlannerVars{Goal: goal, DataDir: dataDir, Now: nowStr()})
-	return body + untrustedDataRules + artifactSpec(workDir)
+	return body + untrustedDataRules + artifactSpec(workDir) +
+		"\nFor CTF challenges, read the challenge attempt history attached to every round. Before adding an intent, compare its target asset, method and conditions with previous attempts. Do not repeat a completed attempt without materially different conditions or new evidence; use list_challenge_records for the full chain when needed. A pending flag candidate or format match does not prove the goal.\n"
 }
 
 // Plan runs one planning round. emit, if non-nil, receives the planner's execution
@@ -493,6 +494,9 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	// One envelope (one fresh nonce) per user message (#124, F3).
 	env := newDataEnvelope()
 	situational := plannerSituational(triggers, storeTriggerLookup(ts), tsx.graphOverviewData(), env)
+	if attemptHistory := tsx.plannerChallengeAttempts(ctx); attemptHistory != "" {
+		situational += "\n\n" + env.wrap("ctf_attempts", attemptHistory)
+	}
 	// Task-level deadline / endgame mode (injected via ctx, see taskclock.go). On the
 	// endgame round, the task-timeout planner wrap-up prompt is spliced into this
 	// round's user input (along with situational) as [this round's operating
@@ -510,7 +514,9 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	situational += tsx.coverageLedgerBlock(tc.Final || budgetRound.WrapUp, env)
 	// This task's work dir <workDir>/tasks/<taskID>; create it first.
 	ctfName, err := ts.TaskCTFName()
-	if err != nil { return false, "", err }
+	if err != nil {
+		return false, "", err
+	}
 	taskDir := ensureRunDir(p.workDir, taskID, 0, ctfName)
 	ctx = intercept.WithReviewContext(ctx, taskDir, intercept.ReviewBackground{})
 	sysBody := plannerSystem(goal, p.workDir, taskDir) + p.lessonsBlock

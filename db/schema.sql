@@ -1608,3 +1608,40 @@ CREATE INDEX IF NOT EXISTS idx_coverage_ledger_history_task ON coverage_ledger_h
 -- written with the guarded terminal status, cleared when the task moves back to a
 -- non-terminal state (revive), so an earlier run's reason never marks a later one.
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS end_reason TEXT NOT NULL DEFAULT '';
+
+-- Task-local challenge records extend the task without changing
+-- the shared asset store or the exploration engine's node and state enums.
+CREATE TABLE IF NOT EXISTS ctf_review_records (
+    id BIGSERIAL PRIMARY KEY,
+    task_id BIGINT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    kind TEXT NOT NULL CHECK (kind IN ('artifact','instance','resource','web_asset','attempt','evidence','fact','flag_candidate')),
+    title TEXT NOT NULL CHECK (btrim(title) <> ''),
+    description TEXT NOT NULL DEFAULT '',
+    parent_id BIGINT,
+    asset_record_id BIGINT,
+    web_asset_id BIGINT,
+    metadata JSONB NOT NULL CHECK (jsonb_typeof(metadata) = 'object'),
+    UNIQUE (task_id, id),
+    FOREIGN KEY (task_id, parent_id) REFERENCES ctf_review_records(task_id, id) ON DELETE CASCADE,
+    FOREIGN KEY (task_id, asset_record_id) REFERENCES ctf_review_records(task_id, id) ON DELETE CASCADE,
+    CHECK (parent_id IS NULL OR parent_id < id),
+    CHECK (asset_record_id IS NULL OR asset_record_id < id),
+    CHECK ((kind = 'web_asset') = (web_asset_id IS NOT NULL)),
+    CHECK (kind NOT IN ('evidence','fact','flag_candidate','web_asset') OR parent_id IS NOT NULL),
+    CHECK (kind <> 'attempt' OR asset_record_id IS NOT NULL),
+    CHECK (kind <> 'artifact' OR (
+        COALESCE(metadata->>'path', '') <> '' AND
+        COALESCE(metadata->>'sha256', '') ~ '^[a-f0-9]{64}$' AND
+        COALESCE(metadata->>'bytes', '') ~ '^[0-9]+$' AND
+        COALESCE(metadata->>'source', '') <> ''
+    ))
+);
+CREATE UNIQUE INDEX IF NOT EXISTS ctf_review_artifact_unique ON ctf_review_records
+    (task_id, (metadata->>'path'), (metadata->>'sha256')) WHERE kind = 'artifact';
+CREATE UNIQUE INDEX IF NOT EXISTS ctf_review_attempt_unique ON ctf_review_records
+    (task_id, asset_record_id, (lower(btrim(metadata->>'method'))), (lower(btrim(COALESCE(metadata->>'conditions', '')))), COALESCE(parent_id, 0))
+    WHERE kind = 'attempt';
+CREATE UNIQUE INDEX IF NOT EXISTS ctf_review_candidate_unique ON ctf_review_records
+    (task_id, parent_id, (metadata->>'value')) WHERE kind = 'flag_candidate';
+CREATE UNIQUE INDEX IF NOT EXISTS ctf_review_web_unique ON ctf_review_records
+    (task_id, web_asset_id) WHERE kind = 'web_asset';

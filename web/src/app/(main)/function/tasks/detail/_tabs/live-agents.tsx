@@ -248,11 +248,31 @@ function AgentTimeline({ agents, now, selected, onSelect }: {
     agent,
     start: Date.parse(agent.started_at),
     end: runEnd(agent, now),
-  })).filter(({ start, end }) => Number.isFinite(start) && Number.isFinite(end));
+  })).filter(({ start, end }) => Number.isFinite(start) && Number.isFinite(end))
+    .map((run) => ({ ...run, end: Math.max(run.start + 1000, run.end) }));
   if (!runs.length) return null;
-  const min = Math.min(...runs.map(({ start }) => start));
-  const max = Math.max(min + 1000, ...runs.map(({ end }) => end));
-  const span = max - min;
+  // Use only the union of actual run intervals as the horizontal time axis.
+  // Long idle periods between runs take no space, while overlapping runs stay
+  // aligned at the same point in time.
+  const intervals: Array<{ start: number; end: number; offset: number }> = [];
+  for (const run of [...runs].sort((a, b) => a.start - b.start)) {
+    const last = intervals.at(-1);
+    if (last && run.start <= last.end) last.end = Math.max(last.end, run.end);
+    else intervals.push({ start: run.start, end: run.end, offset: 0 });
+  }
+  let activeDuration = 0;
+  for (const interval of intervals) {
+    interval.offset = activeDuration;
+    activeDuration += interval.end - interval.start;
+  }
+  const compressedTime = (time: number) => {
+    for (const interval of intervals) {
+      if (time <= interval.end) return interval.offset + Math.max(0, time - interval.start);
+    }
+    return activeDuration;
+  };
+  const min = intervals[0].start;
+  const max = intervals[intervals.length - 1].end;
 
   return (
     <section className="space-y-2 rounded-lg border bg-muted/20 p-3" aria-label="Agent timeline">
@@ -282,8 +302,8 @@ function AgentTimeline({ agents, now, selected, onSelect }: {
               <span className="absolute inset-y-0 left-3/4 border-l border-border/70" />
               <span className={cn("absolute inset-y-0.5 min-w-1.5 rounded-sm", agentStateColor[agent.state])}
                 style={{
-                  left: `${Math.min(99, 100 * (start - min) / span)}%`,
-                  width: `${100 * Math.max(0, end - start) / span}%`,
+                  left: `${Math.min(99, 100 * compressedTime(start) / activeDuration)}%`,
+                  width: `${100 * (compressedTime(end) - compressedTime(start)) / activeDuration}%`,
                 }} />
             </span>
           </button>
@@ -291,6 +311,7 @@ function AgentTimeline({ agents, now, selected, onSelect }: {
       </div>
       <div className="flex justify-between gap-3 text-xs tabular-nums text-muted-foreground">
         <span>{displayTime(new Date(min).toISOString())}</span>
+        {intervals.length > 1 && <span>Idle gaps omitted</span>}
         <span>{displayTime(new Date(max).toISOString())}</span>
       </div>
     </section>
@@ -375,7 +396,7 @@ function ProcessCard({ run }: { run: ProcessRun }) {
           {processStatus(run)}
         </span>
       </header>
-      {run.start && <pre className="max-h-24 overflow-auto whitespace-pre-wrap break-all rounded bg-slate-900 p-2 text-xs text-sky-200">{processLabel(run)}</pre>}
+      {run.start && <pre className="max-h-[calc(8lh_+_1rem)] overflow-auto whitespace-pre-wrap break-all rounded bg-slate-900 p-2 text-xs text-sky-200">{processLabel(run)}</pre>}
       {run.output.length > 0 ? (
         <>
         <div ref={outputRef} className="h-64 overflow-auto rounded-md bg-slate-900/75" aria-label="Process output" tabIndex={0}

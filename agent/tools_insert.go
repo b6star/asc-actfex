@@ -687,6 +687,7 @@ func (t *ToolSet) WorkerTools() []actool.CoreTool {
 		// get_worker_trace: once a work is locked, list steps / search in place / fetch
 		// full content.
 		t.searchAllWorkerTraces(), t.getWorkerTrace(),
+		t.challengeRecords(), t.recordChallenge(),
 		// node_detail: once a worker has an intent_id/node id, it can look up that node's
 		// full detail (pairs with the review above).
 		t.nodeDetail(),
@@ -701,6 +702,7 @@ func (t *ToolSet) WorkerTools() []actool.CoreTool {
 func (t *ToolSet) MainAgentTools() []actool.CoreTool {
 	return []actool.CoreTool{
 		t.graphOverview(), t.listFindings(), t.listFacts(), t.nodeDetail(),
+		t.challengeRecords(), t.recordChallenge(),
 		t.expandDigest(), // cold-digest §6.1
 		t.getWorkerOutput(), t.getWorkerTrace(), t.searchAllWorkerTraces(), t.addHint(), t.addIntent(),
 		// steer_work: the human can inject a course-correction instruction into a running

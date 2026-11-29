@@ -466,6 +466,18 @@ export const api = {
   // ---- workspace file manager (workDir) ----
   workspaceList: (path = "") => get<WorkspaceListing>(`/workspace/list?path=${encodeURIComponent(path)}`),
   workspaceRead: (path: string) => get<WorkspaceFile>(`/workspace/read?path=${encodeURIComponent(path)}`),
+  challengeArtifact: async (taskId: string, recordId: number, mode: "preview" | "download" | "head" = "preview"): Promise<Blob> => {
+    if (MOCK) return new Blob([`(demo) Artifact #${recordId}`], { type: "text/plain" });
+    const token = getToken();
+    const response = await fetch(`/api/tasks/${encodeURIComponent(taskId)}/ctf-review/${recordId}/preview${mode === "download" ? "?download=1" : mode === "head" ? "?head=1" : ""}`, {
+      headers: { ...(token ? { Authorization: `Bearer ${token}` } : {}) },
+    });
+    if (!response.ok) throw new Error(`Could not preview artifact: ${response.status}`);
+    return response.blob();
+  },
+  challengeActivity: (taskId: string, recordId: number) => get<{
+    id: number; kind: string; tool: string; summary: string; detail: string; created_at: string;
+  }>(`/tasks/${encodeURIComponent(taskId)}/ctf-review/${recordId}/activity`),
   taskLogFiles: (id: string) =>
     get<{ files: { path: string; kind: string; size: number; modified_at: number }[] }>(`/tasks/${id}/log-files`),
   taskLogPreview: (id: string, path: string) =>
