@@ -1,6 +1,6 @@
 # ACTFEX
 
-**ACTFEX (Autonomous Capture the Flag Expert)**는 CTF(Capture the Flag) 문제 풀이 과정을 기록하고 분석하기 위한 프로젝트입니다. Go 백엔드, Next.js 웹 화면, PostgreSQL 저장소를 사용합니다.
+**ACTFEX** (Autonomous Capture the Flag Expert)는 CTF(Capture the Flag) 문제 풀이 과정을 기록하고 분석하기 위한 프로젝트입니다. Go 백엔드, Next.js 웹 화면, PostgreSQL 저장소를 사용합니다.
 
 > **현재 상태:** 기존 작업·세션·그래프 기반 위에 ChatGPT 계정 연결과 모델 프로필 지원이 추가되었습니다. 아래의 CTF 전용 데이터 모델과 화면은 아직 개발 목표입니다. 현재 기능과 계획을 구분해 읽어 주세요.
 
