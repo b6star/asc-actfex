@@ -304,8 +304,8 @@ func workerArtifactSpec(runDir string) string {
 // worker (intentID<=0 → task dir only). The "tasks/" segment groups per-task dirs
 // symmetrically with the chat agent's "sessions/<sessionID>". Best-effort mkdir — on
 // failure, writes fail the same way an unwritable CWD would.
-func ensureRunDir(base string, taskID, intentID int64) string {
-	dir := filepath.Join(base, "tasks", strconv.FormatInt(taskID, 10))
+func ensureRunDir(base string, taskID, intentID int64, ctfName ...string) string {
+	dir := db.TaskWorkspaceDir(base, strconv.FormatInt(taskID, 10), ctfName...)
 	if intentID > 0 {
 		dir = filepath.Join(dir, "i"+strconv.FormatInt(intentID, 10))
 	}
@@ -432,12 +432,21 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	// staleness, so compacting it away is harmless.
 	// This intent's dedicated work dir <workDir>/tasks/<taskID>/i<intentID> is created
 	// by the engine first.
-	runDir := ensureRunDir(w.workDir, taskID, intent.ID)
+	ctfName, err := ts.TaskCTFName()
+	if err != nil { return "", WriteCounts{}, err }
+	runDir := ensureRunDir(w.workDir, taskID, intent.ID, ctfName)
 	// The run-wide intent is not the current tool action. Do not forward it or
 	// inherit a parent run's background into the action reviewer.
 	ctx = intercept.WithReviewContext(ctx, runDir, intercept.ReviewBackground{})
 	overview := renderWorkerGraphOverview(tsx.graphOverviewData(), newDataEnvelope())
 	sysBody := workerSystem(w.proxyAddr, w.proxyCACert, w.workDir, runDir) + w.lessonsBlock
+	flagFormat, err := ts.TaskFlagFormat()
+	if err != nil {
+		return "", WriteCounts{}, err
+	}
+	if flagFormat != "" {
+		sysBody += fmt.Sprintf("\n\nOperator-provided flag format: %q. Use it when recognizing or searching for a flag; the format alone is not evidence that a flag was found.", flagFormat)
+	}
 	if w.wantConstraints() {
 		sysBody += constraintBlock(ts) // inject the operation constraints (if any) into the system prompt; the worker strictly obeys them during execution
 	}

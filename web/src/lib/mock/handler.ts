@@ -1181,6 +1181,8 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
     if (categoryID !== undefined && !category) throw new Error("task category not found");
     const created: Task = {
       id,
+      ctf_name: String(b.ctf_name ?? "").trim(),
+      flag_format: String(b.flag_format ?? "").trim(),
       name: String(b.name ?? ""),
       category_id: category?.id,
       category_name: category?.name,
@@ -1612,6 +1614,8 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
 
   // ── Workspace file manager (demo: static sample tree; writes/creates/deletes hit the {ok:true} write fallback below) ──
   if (path === "/workspace/list") return D.workspaceList(q.get("path") ?? "");
+  if (seg[0] === "tasks" && seg[2] === "log-files" && m === "GET") return { files: [] };
+  if (seg[0] === "tasks" && seg[2] === "live-agents" && m === "GET") return { agents: [] };
   if (path === "/workspace/read") return D.workspaceRead(q.get("path") ?? "");
 
   // ── stats ──
@@ -2203,6 +2207,13 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
     const limit = Math.max(1, Number(q.get("limit") ?? 300));
     const items = mockActivity.filter((item) => item.seq > since).slice(0, limit);
     return { items, cursor: items.length ? items[items.length - 1].seq : since };
+  }
+  if (path === "/exploration/activity/history" && q.get("session") === "all") {
+    const before = Number(q.get("before") ?? 0);
+    const limit = Math.max(1, Number(q.get("limit") ?? 200));
+    const matching = mockActivity.filter((item) => !before || item.seq < before);
+    const items = matching.slice(-limit);
+    return { items, earliest_cursor: items[0]?.seq ?? before, has_more: matching.length > limit };
   }
   if (seg[0] === "exploration" && seg[1] === "activity" && seg.length === 3) {
     const a = mockActivity.find((x) => x.seq === Number(seg[2]));

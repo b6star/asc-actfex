@@ -28,6 +28,8 @@ import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select"
 import { Progress } from "@/components/ui/progress";
 import { Switch } from "@/components/ui/switch";
 import { api } from "@/lib/api";
+import { LiveAgents } from "./live-agents";
+import { StatusSummary } from "./status-summary";
 import type {
   AssetInterceptKind,
   AssetInterceptRule,
@@ -434,6 +436,8 @@ export function OverviewTab({ taskId }: { taskId: string }) {
 
   return (
     <div className="flex flex-col gap-4">
+      <StatusSummary task={task} intents={intents} />
+      <LiveAgents key={taskId} taskId={taskId} intents={intents} />
       {/* Original task description and goal (as filled in at creation), pinned at the top for reference. */}
       <Card>
         <CardHeader>
@@ -934,7 +938,7 @@ export function OverviewTab({ taskId }: { taskId: string }) {
             <div className="text-xs text-muted-foreground">Last activity</div>
             <div className="mt-1 inline-flex items-center gap-1 text-sm">
               <ClockIcon className="size-3.5" />
-              {task?.last_activity ? new Date(task.last_activity).toLocaleTimeString("zh-CN") : "—"}
+              {task?.last_activity ? new Date(task.last_activity).toLocaleTimeString("en-US") : "—"}
             </div>
           </div>
           <div>
@@ -948,7 +952,7 @@ export function OverviewTab({ taskId }: { taskId: string }) {
               <div className="text-xs text-muted-foreground">Completed at</div>
               <div className="mt-1 inline-flex items-center gap-1 text-sm">
                 <ClockIcon className="size-3.5" />
-                {new Date(task.completed_unix * 1000).toLocaleString("zh-CN")}
+                {new Date(task.completed_unix * 1000).toLocaleString("en-US")}
               </div>
             </div>
           ) : null}

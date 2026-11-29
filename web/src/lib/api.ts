@@ -9,6 +9,7 @@ import { mockHandle } from "@/lib/mock/handler";
 import type {
   ActiveFindingRetest,
   Activity,
+  LiveAgent,
   Agent,
   AgentDetail,
   AgentTrigger,
@@ -110,6 +111,20 @@ import type {
 function getToken(): string | null {
   if (typeof window === "undefined") return null;
   return localStorage.getItem("artex_token");
+}
+
+async function fetchWorkspaceFile(path: string, taskId?: string): Promise<Blob> {
+  if (MOCK) return new Blob([`(demo) Sample content of ${path}.`], { type: "text/plain" });
+  const token = getToken();
+  const query = `path=${encodeURIComponent(path)}`;
+  const url = taskId
+    ? `/api/tasks/${taskId}/log-files?download=1&${query}`
+    : `/api/workspace/download?${query}`;
+  const response = await fetch(url, {
+    headers: { ...(token ? { Authorization: `Bearer ${token}` } : {}) },
+  });
+  if (!response.ok) throw new Error(`Could not read file: ${response.status}`);
+  return response.blob();
 }
 
 export async function http<T>(path: string, init?: RequestInit): Promise<T> {
@@ -253,6 +268,8 @@ export const api = {
   task: (id: string) => get<Task>(`/tasks/${encodeURIComponent(id)}`),
   createTask: (input: {
     name?: string;
+    ctfName: string;
+    flagFormat?: string;
     categoryId?: number;
     description: string;
     goal: string;
@@ -269,6 +286,8 @@ export const api = {
     post<Task>("/tasks", {
       name: input.name ?? "",
       category_id: input.categoryId ?? null,
+      ctf_name: input.ctfName,
+      flag_format: input.flagFormat,
       description: input.description,
       goal: input.goal,
       llm_profile_ids: input.llmProfileIds ?? [],
@@ -447,6 +466,12 @@ export const api = {
   // ---- workspace file manager (workDir) ----
   workspaceList: (path = "") => get<WorkspaceListing>(`/workspace/list?path=${encodeURIComponent(path)}`),
   workspaceRead: (path: string) => get<WorkspaceFile>(`/workspace/read?path=${encodeURIComponent(path)}`),
+  taskLogFiles: (id: string) =>
+    get<{ files: { path: string; kind: string; size: number; modified_at: number }[] }>(`/tasks/${id}/log-files`),
+  taskLogPreview: (id: string, path: string) =>
+    get<{ content: string; binary: boolean; truncated: boolean }>(
+      `/tasks/${id}/log-files?path=${encodeURIComponent(path)}`,
+    ),
   workspaceWrite: (path: string, content: string) =>
     post<{ ok: boolean; path: string }>(`/workspace/write`, { path, content }),
   workspaceMkdir: (path: string) => post<{ ok: boolean; path: string }>(`/workspace/mkdir`, { path }),
@@ -464,18 +489,8 @@ export const api = {
     if (!r.ok) throw new Error(`Upload failed: ${r.status}`);
     return r.json() as Promise<{ uploaded: number }>;
   },
-  workspaceDownload: async (path: string) => {
-    let blob: Blob;
-    if (MOCK) {
-      blob = new Blob([`(demo) Sample download content of ${path}.`], { type: "text/plain" });
-    } else {
-      const token = getToken();
-      const r = await fetch(`/api/workspace/download?path=${encodeURIComponent(path)}`, {
-        headers: { ...(token ? { Authorization: `Bearer ${token}` } : {}) },
-      });
-      if (!r.ok) throw new Error(`Download failed: ${r.status}`);
-      blob = await r.blob();
-    }
+  workspaceDownload: async (path: string, taskId?: string) => {
+    const blob = await fetchWorkspaceFile(path, taskId);
     const objUrl = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = objUrl;
@@ -484,6 +499,17 @@ export const api = {
     a.click();
     a.remove();
     URL.revokeObjectURL(objUrl);
+  },
+  taskLogText: async (taskId: string, path: string) => {
+    const file = await fetchWorkspaceFile(path, taskId);
+    const bytes = await file.arrayBuffer();
+    try {
+      const text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
+      if (!text.includes("\0")) return text;
+    } catch {
+      // Invalid UTF-8 can only be downloaded.
+    }
+    throw new Error("Download this file to open it.");
   },
 
   // ---- assets ----
@@ -743,7 +769,8 @@ export const api = {
     }));
   },
   activityDetail: (id: number, task?: string) => get<{ detail: string }>(`/exploration/activity/${id}${tq(task)}`),
-  // Reverse-paginated session history. session = "main" | "plan" | "intent:<id>".
+  liveAgents: (task: string) => get<{ agents: LiveAgent[] }>(`/tasks/${encodeURIComponent(task)}/live-agents`),
+  // Reverse-paginated session history. session = "all" | "main" | "plan" | "intent:<id>".
   // before=0 → latest page; before=<id> → the older page ending before that id.
   // snapshotCursor is the TASK-level max id at query time — open the task SSE at
   // since=snapshotCursor so history (id≤cursor) and the live tail (id>cursor) meet

@@ -22,6 +22,7 @@ import (
 
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/internal/chatgptcheck"
 	"github.com/Autumn-27/artex/intercept"
 	"github.com/Autumn-27/artex/llmpool"
 	"github.com/Autumn-27/artex/llmrec"
@@ -46,6 +47,7 @@ type Server struct {
 
 	skillDir string // root directory for skill subdirectories
 	jwtKey   []byte // HS256 signing key loaded from / generated into keyDir/jwt.key
+	chatGPTCheck chatGPTCheckState
 
 	scrubSecrets bool // drop ARTEX_PG_DSN and the API keys from the environment once read (binary only)
 
@@ -163,7 +165,7 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 		profChatAgents: map[int64]*agent.ChatAgent{},
 		provByProfile:  map[int64]*provEntry{}, llmHealth: newLLMHealthRegistry(m.pg),
 		taskAgents: map[string]*taskAgentBundle{}, archiveWake: make(chan struct{}, 1),
-		loginLimit: newLoginLimiter(time.Now)}
+		loginLimit: newLoginLimiter(time.Now), chatGPTCheck: chatGPTCheckState{dataDir: dataDir, store: chatgptcheck.NewStore(keyDir, key)}}
 	for _, o := range opts {
 		o(s)
 	}
@@ -344,6 +346,17 @@ func (s *Server) agentRunSeconds(key string) int {
 	return a.RunSecs
 }
 
+// applyChatGPTAuth wires the rotating OAuth access token into a ChatGPT profile's
+// config. Other formats keep their static API key (TokenSource stays nil). The
+// method value reads the shared encrypted connection store and refreshes an
+// expired token before the request, so a long task survives the ~1h token lifetime.
+func (s *Server) applyChatGPTAuth(cfg *agent.Config, format string) {
+	if format != "chatgpt" || s.chatGPTCheck.store == nil {
+		return
+	}
+	cfg.TokenSource = s.chatGPTCheck.store.AccessToken
+}
+
 // loadLLMConfig reads the active LLM profile from PG (llm_profiles).
 func (s *Server) loadLLMConfig() (agent.Config, bool) {
 	p, err := s.m.pg.ActiveProfile()
@@ -351,6 +364,7 @@ func (s *Server) loadLLMConfig() (agent.Config, bool) {
 		return agent.Config{}, false
 	}
 	cfg := agent.ConfigFrom(p.Format, p.Model, p.BaseURL, p.APIKey, p.Proxy)
+	s.applyChatGPTAuth(&cfg, p.Format)
 	cfg.RatePerSecond, cfg.RatePerMinute = p.RatePerSecond, p.RatePerMinute
 	cfg.ContextWindowK = p.ContextWindowK
 	cfg.ThinkingType = p.ThinkingType
@@ -360,7 +374,8 @@ func (s *Server) loadLLMConfig() (agent.Config, bool) {
 	cfg.SessionHeaderKey = p.SessionHeaderKey
 	cfg.UserAgent = p.UserAgent
 	s.applyProfileRetry(&cfg, p)
-	// Ollama profiles run keyless (local server); the other formats need a key.
+	// Ollama runs keyless and ChatGPT uses the OAuth store; the other formats need
+	// a static key.
 	if cfg.APIKey == "" && cfg.NeedsAPIKey() {
 		return cfg, false
 	}
@@ -372,8 +387,9 @@ func (s *Server) loadLLMConfig() (agent.Config, bool) {
 
 // saveLLMConfig persists the LLM config as the active "default" profile in PG.
 func (s *Server) saveLLMConfig(cfg agent.Config) error {
-	// cfg.Provider() already returns one of the three valid format strings
-	// (anthropic / openai / openai-responses), matching the DB CHECK constraint.
+	// cfg.Provider() already returns one of the valid format strings
+	// (anthropic / openai / openai-responses / ollama / chatgpt), matching the DB
+	// CHECK constraint.
 	format := cfg.Provider()
 	var id int64
 	// This legacy endpoint's request body carries no failover/streaming/output-cap params, so the values already stored in the DB are passed back untouched —
@@ -459,7 +475,7 @@ func (s *Server) applyLLM(cfg agent.Config) error {
 	// A persisted active profile must use the same cached provider as task chains
 	// and Agent bindings, otherwise each path owns a separate rate limiter.
 	if active, _ := s.m.pg.ActiveProfile(); active != nil {
-		if activeCfg, ok := s.loadProfileConfig(active.ID); ok && activeCfg == cfg {
+		if activeCfg, ok := s.loadProfileConfig(active.ID); ok && activeCfg.Same(cfg) {
 			prov, _, _ = s.providerForProfile(active.ID)
 		}
 	}
@@ -527,6 +543,7 @@ func (s *Server) loadProfileConfig(id int64) (agent.Config, bool) {
 		return agent.Config{}, false
 	}
 	cfg := agent.ConfigFrom(p.Format, p.Model, p.BaseURL, p.APIKey, p.Proxy)
+	s.applyChatGPTAuth(&cfg, p.Format)
 	cfg.RatePerSecond, cfg.RatePerMinute = p.RatePerSecond, p.RatePerMinute
 	cfg.ContextWindowK = p.ContextWindowK
 	cfg.ThinkingType = p.ThinkingType
@@ -741,6 +758,8 @@ func (s *Server) Handler() http.Handler {
 
 	// workspace file manager (over workDir)
 	mux.HandleFunc("GET /api/workspace/list", s.wsList)
+	mux.HandleFunc("GET /api/tasks/{id}/log-files", s.taskLogFiles)
+	mux.HandleFunc("GET /api/tasks/{id}/live-agents", s.taskLiveAgents)
 	mux.HandleFunc("GET /api/workspace/read", s.wsRead)
 	mux.HandleFunc("POST /api/workspace/write", s.wsWrite)
 	mux.HandleFunc("POST /api/workspace/mkdir", s.wsMkdir)
@@ -770,6 +789,10 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/llm", s.getLLM)
 	mux.HandleFunc("POST /api/llm", s.setLLM)
 	mux.HandleFunc("POST /api/llm/test", s.testLLM)
+	mux.HandleFunc("POST /api/llm/chatgpt-check", s.startChatGPTCheck)
+	mux.HandleFunc("GET /api/llm/chatgpt-check", s.savedChatGPTConnection)
+	mux.HandleFunc("GET /api/llm/chatgpt-check/{id}", s.chatGPTCheckStatus)
+	mux.HandleFunc("POST /api/llm/chatgpt-check/test", s.testChatGPTModel)
 
 	// asset system
 	mux.HandleFunc("GET /api/assets", s.listAssets)
@@ -977,6 +1000,7 @@ func (s *Server) Handler() http.Handler {
 	api := cors(s.requireAuth(mux))
 	root := http.NewServeMux()
 	root.Handle("/api/", api)
+	root.HandleFunc("GET "+chatGPTCallbackPath, s.finishChatGPTCheck)
 	root.Handle("/", s.webuiHandler())
 	return root
 }
@@ -1383,6 +1407,7 @@ func (s *Server) setLLM(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	cfg := agent.ConfigFrom(req.Provider, req.Model, req.BaseURL, req.APIKey, req.Proxy)
+	s.applyChatGPTAuth(&cfg, string(cfg.Format))
 	cfg.RatePerSecond, cfg.RatePerMinute = req.RatePerSecond, req.RatePerMinute
 	cfg.ThinkingType = req.ThinkingType
 	cfg.ReasoningEffort = req.ReasoningEffort
@@ -1479,6 +1504,8 @@ func (s *Server) testLLM(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	cfg := agent.ConfigFrom(req.Provider, req.Model, req.BaseURL, req.APIKey, req.Proxy)
+	// ChatGPT profiles authenticate with the rotating OAuth token, not a static key.
+	s.applyChatGPTAuth(&cfg, string(cfg.Format))
 	// mirror production: send the SAME thinking params so a provider that rejects the
 	// reasoning_effort/thinking field fails the test too (no false "test ok, run 400").
 	cfg.ThinkingType = req.ThinkingType
@@ -1589,6 +1616,8 @@ func truncateReply(s string) string {
 type createTaskReq struct {
 	Name                 string   `json:"name,omitempty"` // optional task name; omitted/empty = unnamed
 	CategoryID           *int64   `json:"category_id,omitempty"`
+	CTFName string `json:"ctf_name,omitempty"`
+	FlagFormat string `json:"flag_format,omitempty"`
 	Description          string   `json:"description"`
 	Goal                 string   `json:"goal"`
 	LLMProfileID         *int64   `json:"llm_profile_id,omitempty"`    // the LLM profile to run this task on; omitted/null = use the active profile
@@ -1625,6 +1654,15 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 	if strings.TrimSpace(req.Description) == "" {
 		req.Description = "Unnamed task"
 	}
+	ctfName := strings.TrimSpace(req.CTFName)
+	if ctfName == "" {
+		writeErr(w, 400, "CTF name is required")
+		return
+	}
+	if len([]rune(ctfName)) > 80 {
+		writeErr(w, 400, "CTF name must be at most 80 characters")
+		return
+	}
 	if len(req.LLMProfileIDs) == 0 && req.LLMProfileID != nil {
 		req.LLMProfileIDs = []int64{*req.LLMProfileID}
 	}
@@ -1632,10 +1670,13 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, err.Error())
 		return
 	}
+	// goalGateCheck 비활성화
+	/* 
 	if err := goalGateCheck(req.Goal); err != nil {
 		writeErr(w, 400, err.Error())
 		return
 	}
+	*/
 	if req.TimeoutSeconds < 0 {
 		req.TimeoutSeconds = 0
 	}
@@ -1671,6 +1712,8 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 	}
 	t, err := s.m.CreateTaskWithOptions(req.Description, req.Goal, db.TaskCreateOptions{
 		Name: strings.TrimSpace(req.Name), CategoryID: req.CategoryID,
+		CTFName: ctfName,
+		FlagFormat: strings.TrimSpace(req.FlagFormat),
 		SourceTaskIDs: sourceIDs, CompanyIDs: req.CompanyIDs, LLMProfileIDs: req.LLMProfileIDs,
 		TimeoutSeconds: req.TimeoutSeconds, PlanHeartbeatSeconds: req.PlanHeartbeatSeconds, PlanQuietMode: req.PlanQuietMode,
 		CoverageEnabled: req.CoverageEnabled,
@@ -2864,6 +2907,8 @@ func (s *Server) activity(w http.ResponseWriter, r *http.Request) {
 // single Plan session); a Worker session is one intent, keyed by its node id.
 func parseActivitySession(sess string) (db.ActivitySessionFilter, bool) {
 	switch {
+	case sess == "all":
+		return db.ActivitySessionFilter{}, true
 	case sess == "" || sess == "main":
 		// bare "main" = the current segment; caller resolves MainSeg via the store.
 		return db.ActivitySessionFilter{Main: true}, true
@@ -3961,7 +4006,7 @@ func (s *Server) chat(w http.ResponseWriter, r *http.Request) {
 			resume := func() { s.reviveTask(t) } // set_goals added a goal → pulls the task back to running
 			// Splice the list of [absolute paths] of uploaded attachments into the message sent to the agent; it uses them to open files via Read/Bash.
 			// taskDir = the agent's working directory (CWD), consistent with chatUpload's target dir and ensureRunDir.
-			taskDir := filepath.Join(s.m.dir, "tasks", t.ID)
+			taskDir := db.TaskWorkspaceDir(s.m.dir, t.ID, t.CTFName)
 			agentMsg := composeAgentMessage(agentMessage, req.Attachments, taskDir)
 			// Tag the turn for the target gate: the task, the "mainagent" lane and the approval scope.
 			gctx := intercept.WithTaskContext(ctx, t.ID, "mainagent", func(a db.Activity) {

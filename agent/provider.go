@@ -18,6 +18,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"reflect"
 	"regexp"
 	"strings"
 	"time"
@@ -90,6 +91,15 @@ type Config struct {
 	// LLM request built from this config. Empty = don't set it, leaving the Go/Norma
 	// default UA untouched (the historical behavior). Validated by ValidateUserAgent.
 	UserAgent string
+	// TokenSource, when non-nil, supplies the Authorization Bearer token for each
+	// outbound request instead of the static APIKey. Used by the ChatGPT OAuth
+	// format (FormatChatGPT), whose access token expires and must be refreshed;
+	// the transport calls it per request, so a long task survives token rotation.
+	// Nil = use the static APIKey (the historical API-key behavior).
+	//
+	// Because func values are not comparable, Config must not be compared with ==.
+	// Use Config.Same instead.
+	TokenSource func(ctx context.Context) (string, error)
 	// Retry holds the retry parameters resolved for this config (profile override →
 	// global policy → built-in default, resolved server-side). See RetryConfig for
 	// the per-layer semantics; zero values = fully inherit the built-in defaults.
@@ -151,6 +161,23 @@ const DefaultOllamaBaseURL = "http://127.0.0.1:11434/v1"
 // to the local server) and keeps the header stable.
 const ollamaPlaceholderKey = "ollama"
 
+// FormatChatGPT marks a profile authenticated by the local ChatGPT OAuth
+// connection instead of a static API key. On the wire it speaks OpenAI's
+// Responses API (https://api.openai.com/v1/responses); the distinct sentinel
+// matters because the credential is a rotating access token fetched per request
+// from the encrypted connection store, and no static API key is required.
+// See Config.TokenSource.
+const FormatChatGPT llm.Format = "chatgpt"
+
+// DefaultChatGPTBaseURL is the OpenAI API base for OAuth-backed ChatGPT calls.
+// The provider appends "/responses" itself.
+const DefaultChatGPTBaseURL = "https://api.openai.com/v1"
+
+// chatgptPlaceholderKey is sent as the Bearer token before the transport replaces
+// it with the live OAuth token. A concrete value keeps the SDK from falling back
+// to OPENAI_API_KEY.
+const chatgptPlaceholderKey = "chatgpt-oauth"
+
 // normalizeOllamaBaseURL maps whatever the operator typed onto the /v1 root the
 // OpenAI-compatible provider expects: it strips a pasted "/chat/completions"
 // suffix, an empty value becomes the local default, and a missing "/v1" is
@@ -168,9 +195,24 @@ func normalizeOllamaBaseURL(raw string) string {
 	return b
 }
 
-// NeedsAPIKey reports whether this provider format requires an API key to be
-// usable. Ollama (local server) is keyless; every cloud format needs one.
-func (c Config) NeedsAPIKey() bool { return c.Format != FormatOllama }
+// NeedsAPIKey reports whether this provider format requires a static API key to
+// be usable. Ollama (local server) is keyless, and the ChatGPT OAuth format uses
+// a rotating token from its connection store; every other cloud format needs one.
+func (c Config) NeedsAPIKey() bool { return c.Format != FormatOllama && c.Format != FormatChatGPT }
+
+// Same reports whether c and o describe the same provider configuration. It is the
+// replacement for ==, which no longer compiles now that Config carries the
+// TokenSource func: closures are never identical, so TokenSource is compared by
+// presence only. An equivalent profile rebuilt with a fresh closure still matches.
+func (c Config) Same(o Config) bool {
+	if (c.TokenSource == nil) != (o.TokenSource == nil) {
+		return false
+	}
+	// A struct containing a func field is not comparable even when the func is nil,
+	// so compare field-wise via DeepEqual after normalizing the func away.
+	c.TokenSource, o.TokenSource = nil, nil
+	return reflect.DeepEqual(c, o)
+}
 
 // CompactionWindow returns the model context window in TOKENS for compaction
 // thresholds, resolved from the user-configured size (ContextWindowK). 0/unset →
@@ -306,6 +348,17 @@ func ConfigFrom(provider, model, baseURL, apiKey, proxy string) Config {
 		if c.Model == "" {
 			c.Model = "llama3.2"
 		}
+	case "chatgpt":
+		c.Format = FormatChatGPT
+		// OAuth-backed Responses API. The provider appends "/responses"; tolerate a
+		// full endpoint URL, and default to OpenAI's API base when none is given.
+		c.BaseURL = strings.TrimRight(strings.TrimSuffix(c.BaseURL, "/responses"), "/")
+		if c.BaseURL == "" {
+			c.BaseURL = DefaultChatGPTBaseURL
+		}
+		if c.Model == "" {
+			c.Model = "gpt-6-sol"
+		}
 	default:
 		c.Format = llm.FormatAnthropic
 		// provider appends "/v1/messages".
@@ -328,7 +381,7 @@ func isFalsy(s string) bool {
 }
 
 // Provider returns the short provider name
-// ("anthropic"/"openai"/"openai-responses"/"ollama").
+// ("anthropic"/"openai"/"openai-responses"/"ollama"/"chatgpt").
 func (c Config) Provider() string {
 	switch c.Format {
 	case llm.FormatOpenAI:
@@ -337,6 +390,8 @@ func (c Config) Provider() string {
 		return "openai-responses"
 	case FormatOllama:
 		return "ollama"
+	case FormatChatGPT:
+		return "chatgpt"
 	}
 	return "anthropic"
 }
@@ -345,7 +400,7 @@ func (c Config) Provider() string {
 // limiter lives on the single provider instance — so planner + all workers +
 // main agent (which share this provider) are bounded by one shared rate limit.
 func (c Config) NewProvider() (llm.Provider, error) {
-	client, err := quotaAwareHTTPClient(c.Proxy, c.SessionHeaderKey, c.UserAgent)
+	client, err := quotaAwareHTTPClient(c.Proxy, c.SessionHeaderKey, c.UserAgent, c.TokenSource)
 	if err != nil {
 		return nil, err
 	}
@@ -364,6 +419,18 @@ func (c Config) NewProvider() (llm.Provider, error) {
 		}
 		if strings.TrimSpace(apiKey) == "" {
 			apiKey = ollamaPlaceholderKey
+		}
+	}
+	// ChatGPT OAuth speaks the Responses API. The static key is only a placeholder:
+	// the transport overwrites Authorization with the live OAuth token on every
+	// request (see quotaAwareTransport.RoundTrip).
+	if wireFormat == FormatChatGPT {
+		wireFormat = llm.FormatOpenAIResponses
+		if strings.TrimSpace(baseURL) == "" {
+			baseURL = DefaultChatGPTBaseURL
+		}
+		if strings.TrimSpace(apiKey) == "" {
+			apiKey = chatgptPlaceholderKey
 		}
 	}
 	lc := llm.Config{
@@ -447,6 +514,10 @@ type quotaAwareTransport struct {
 	// userAgent, when non-empty, is set as the User-Agent header on every request.
 	// Empty leaves the default UA untouched. See Config.UserAgent.
 	userAgent string
+	// tokenSource, when non-nil, supplies the per-request Bearer token and
+	// overrides whatever Authorization header the SDK set from the static key.
+	// See Config.TokenSource.
+	tokenSource func(ctx context.Context) (string, error)
 }
 
 func (t quotaAwareTransport) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -463,6 +534,18 @@ func (t quotaAwareTransport) RoundTrip(req *http.Request) (*http.Response, error
 	// underlying transport's default UA exactly as before.
 	if t.userAgent != "" {
 		req.Header.Set("User-Agent", t.userAgent)
+	}
+	// Rotating OAuth token (ChatGPT): fetch the currently valid access token and
+	// override the SDK's static-key Authorization. Placed after the SDK built the
+	// request (we are the RoundTripper), so it wins regardless of the placeholder.
+	if t.tokenSource != nil {
+		token, err := t.tokenSource(req.Context())
+		if err != nil {
+			return nil, err
+		}
+		if token != "" {
+			req.Header.Set("Authorization", "Bearer "+token)
+		}
 	}
 	// When LLM recording is on, the Recorder puts a Capture on the context so the
 	// raw wire bodies can be persisted. This is the only layer that still sees
@@ -516,7 +599,7 @@ func requestBodySnapshot(req *http.Request) string {
 	return string(b)
 }
 
-func quotaAwareHTTPClient(proxy, sessionHeaderKey, userAgent string) (*http.Client, error) {
+func quotaAwareHTTPClient(proxy, sessionHeaderKey, userAgent string, tokenSource func(ctx context.Context) (string, error)) (*http.Client, error) {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	proxy = strings.TrimSpace(proxy)
 	if proxy == "" {
@@ -535,7 +618,12 @@ func quotaAwareHTTPClient(proxy, sessionHeaderKey, userAgent string) (*http.Clie
 		}
 		transport.Proxy = http.ProxyURL(proxyURL)
 	}
-	return &http.Client{Transport: quotaAwareTransport{base: transport, sessionHeaderKey: strings.TrimSpace(sessionHeaderKey), userAgent: strings.TrimSpace(userAgent)}}, nil
+	return &http.Client{Transport: quotaAwareTransport{
+		base:             transport,
+		sessionHeaderKey: strings.TrimSpace(sessionHeaderKey),
+		userAgent:        strings.TrimSpace(userAgent),
+		tokenSource:      tokenSource,
+	}}, nil
 }
 
 // MaxUserAgentLen bounds a custom User-Agent value. Generous for real UA strings

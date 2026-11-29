@@ -131,7 +131,9 @@ func (m *MainAgent) Chat(ctx context.Context, taskID int64, mainSeg int, as *db.
 	tools, def, cleanup := AugmentTools(ctx, "mainagent", base)
 	defer cleanup()
 	// this task's working directory <workDir>/tasks/<taskID>, created up front.
-	mainDir := ensureRunDir(m.workDir, taskID, 0)
+	ctfName, err := ts.TaskCTFName()
+	if err != nil { return "", err }
+	mainDir := ensureRunDir(m.workDir, taskID, 0, ctfName)
 	ctx = intercept.WithReviewWorkingDirectory(ctx, mainDir)
 	system, boundary := deferredSystem(mainAgentSystem(goal, m.workDir, mainDir), def)
 	opts := agentcore.Options{

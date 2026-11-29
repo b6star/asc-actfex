@@ -89,7 +89,7 @@ func taskArchivePath(dataDir string, archiveID int64, taskID string) string {
 	return filepath.Join(taskArchiveRoot(dataDir), fmt.Sprintf("task-%s-%d.tar.zst", taskID, archiveID))
 }
 
-func stageTaskArchiveFiles(dataDir string, archiveID int64, taskID string, explorationID int64) (*taskArchiveFileStage, error) {
+func stageTaskArchiveFiles(dataDir string, archiveID int64, taskID string, explorationID int64, ctfName ...string) (*taskArchiveFileStage, error) {
 	root := filepath.Join(taskArchiveRoot(dataDir), ".staging", strconv.FormatInt(archiveID, 10))
 	stage := &taskArchiveFileStage{root: root, payload: filepath.Join(root, "payload")}
 	journalPath := filepath.Join(root, "journal.json")
@@ -117,7 +117,7 @@ func stageTaskArchiveFiles(dataDir string, archiveID int64, taskID string, explo
 	}
 	stage.journal = archiveStageJournal{ArchiveID: archiveID, TaskID: taskID}
 	targets := []archiveFileMove{}
-	taskDir := filepath.Join(dataDir, "tasks", taskID)
+	taskDir := pgdb.TaskWorkspaceDir(dataDir, taskID, ctfName...)
 	if _, err := os.Lstat(taskDir); err == nil {
 		targets = append(targets, archiveFileMove{Source: taskDir, Relative: filepath.Join("files", "tasks", taskID)})
 	} else if !os.IsNotExist(err) {
@@ -227,7 +227,7 @@ func (s *taskArchiveFileStage) commit() error {
 	return os.RemoveAll(s.root)
 }
 
-func installTaskArchiveFiles(dataDir, extractedDir, taskID string, archiveID int64) (*taskArchiveRestoreFiles, error) {
+func installTaskArchiveFiles(dataDir, extractedDir, taskID string, archiveID int64, ctfName ...string) (*taskArchiveRestoreFiles, error) {
 	stage := &taskArchiveRestoreFiles{extracted: extractedDir}
 	numericTaskID, err := strconv.ParseInt(taskID, 10, 64)
 	if err != nil || numericTaskID <= 0 {
@@ -236,7 +236,7 @@ func installTaskArchiveFiles(dataDir, extractedDir, taskID string, archiveID int
 	sources := []restoredArchivePath{}
 	workspace := filepath.Join(extractedDir, "files", "tasks", taskID)
 	if _, err := os.Lstat(workspace); err == nil {
-		sources = append(sources, restoredArchivePath{Source: workspace, Destination: filepath.Join(dataDir, "tasks", taskID)})
+		sources = append(sources, restoredArchivePath{Source: workspace, Destination: pgdb.TaskWorkspaceDir(dataDir, taskID, ctfName...)})
 	} else if !os.IsNotExist(err) {
 		return nil, err
 	}

@@ -509,9 +509,18 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	budgetRound, _ := ctx.Value(budgetRoundKey{}).(BudgetRound)
 	situational += tsx.coverageLedgerBlock(tc.Final || budgetRound.WrapUp, env)
 	// This task's work dir <workDir>/tasks/<taskID>; create it first.
-	taskDir := ensureRunDir(p.workDir, taskID, 0)
+	ctfName, err := ts.TaskCTFName()
+	if err != nil { return false, "", err }
+	taskDir := ensureRunDir(p.workDir, taskID, 0, ctfName)
 	ctx = intercept.WithReviewContext(ctx, taskDir, intercept.ReviewBackground{})
 	sysBody := plannerSystem(goal, p.workDir, taskDir) + p.lessonsBlock
+	flagFormat, err := ts.TaskFlagFormat()
+	if err != nil {
+		return false, "", err
+	}
+	if flagFormat != "" {
+		sysBody += fmt.Sprintf("\n\nOperator-provided flag format: %q. Include this format in relevant exploration intents; the format alone is not evidence that a flag was found.", flagFormat)
+	}
 	constraints := ""
 	if p.wantConstraints() {
 		constraints = constraintBlock(ts)

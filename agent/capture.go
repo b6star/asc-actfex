@@ -12,6 +12,7 @@ import (
 	"github.com/Autumn-27/norma/agentcore"
 	"github.com/Autumn-27/norma/harness"
 	"github.com/Autumn-27/norma/llm"
+	actool "github.com/Autumn-27/norma/tool"
 )
 
 // captureRun drives one agent turn-to-completion over Session.Prompt and emits a
@@ -35,6 +36,11 @@ func captureRun(ctx context.Context, opts agentcore.Options, input string, emit 
 // multiple prompts on the SAME conversation (e.g. a settlement round that reuses
 // the worker's accumulated context after the main run hit max_turns).
 func captureRunSession(ctx context.Context, s *agentcore.Session, input string, emit func(db.Activity)) (string, harness.TerminalReason, error) {
+	if emit != nil && RunInfoFrom(ctx).TaskID > 0 {
+		ctx = actool.WithProcessObserver(ctx, observeTerminal(emit))
+		emit(db.Activity{Kind: "agent_start", Summary: "Agent started"})
+		defer emit(db.Activity{Kind: "agent_end", Summary: "Agent finished"})
+	}
 	ctx, auditTrace := intercept.WithTrace(ctx, input, approvalHistory(s.Messages()))
 	defer auditTrace.Finish()
 	var reason harness.TerminalReason

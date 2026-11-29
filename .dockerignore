@@ -6,6 +6,9 @@ server/webui/dist
 /artex
 data
 keys
+**/chatgpt-connection.enc
+**/chatgpt-recovery-client-id
+**/.chatgpt-connection-*.tmp
 backups
 .env
 config.json

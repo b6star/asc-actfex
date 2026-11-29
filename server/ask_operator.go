@@ -61,7 +61,7 @@ func (s *Server) toolAskOperator() actool.CoreTool {
 			if t == nil {
 				return actool.Errorf("Error: task not found"), nil
 			}
-			att, err := stageAskOperatorImage(s.m.dir, taskID, req.ImagePath)
+			att, err := stageAskOperatorImage(s.m.dir, taskID, req.ImagePath, t.CTFName)
 			if err != nil {
 				return actool.Errorf("Error: " + err.Error()), nil
 			}
@@ -159,7 +159,7 @@ func askOperatorActivity(text string, att []chatAttachment, derived []string) db
 // stageAskOperatorImage copies the referenced image into the task's uploads dir
 // (the same place chat uploads land, so the transcript attachment card resolves)
 // and returns the attachment descriptor. Empty src returns no attachment.
-func stageAskOperatorImage(dataDir, taskID, src string) ([]chatAttachment, error) {
+func stageAskOperatorImage(dataDir, taskID, src string, ctfName ...string) ([]chatAttachment, error) {
 	src = strings.TrimSpace(src)
 	if src == "" {
 		return nil, nil
@@ -175,7 +175,7 @@ func stageAskOperatorImage(dataDir, taskID, src string) ([]chatAttachment, error
 	if st.Size() > askOperatorMaxImage {
 		return nil, fmt.Errorf("image too large (%s, max 10MB)", humanBytes(st.Size()))
 	}
-	dir := filepath.Join(dataDir, "tasks", taskID, "uploads")
+	dir := filepath.Join(db.TaskWorkspaceDir(dataDir, taskID, ctfName...), "uploads")
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, err
 	}

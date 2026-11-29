@@ -1,0 +1,255 @@
+package server
+
+import (
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net"
+	"net/http"
+	"os"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/Autumn-27/artex/internal/chatgptcheck"
+	"github.com/google/uuid"
+)
+
+const (
+	chatGPTCallbackPath = chatgptcheck.CallbackPath
+	chatGPTCheckTTL = 5 * time.Minute
+	maxChatGPTChecks = 16
+)
+
+type chatGPTCheckState struct {
+	dataDir string
+	store *chatgptcheck.Store
+	mu sync.Mutex
+	attempts map[string]*chatGPTAttempt
+}
+
+type chatGPTAttempt struct {
+	owner [32]byte
+	state, nonce, verifier, redirect string
+	expires time.Time
+	result chatGPTCheckResult
+	registration chatgptcheck.Registration
+}
+
+type chatGPTCheckResult struct {
+	Status string `json:"status"`
+	Model string `json:"model,omitempty"`
+	Error string `json:"error,omitempty"`
+	Models []chatgptcheck.Model `json:"models,omitempty"`
+	ExpiresAt *time.Time `json:"expires_at,omitempty"`
+	RefreshExpiresAt *time.Time `json:"refresh_expires_at,omitempty"`
+}
+
+func chatGPTLocalOrigin(r *http.Request) (string, bool) {
+	host, port, err := net.SplitHostPort(r.Host)
+	n, portErr := strconv.Atoi(port)
+	if err != nil || host != "127.0.0.1" || portErr != nil || n < 1 || n > 65535 || strconv.Itoa(n) != port {
+		return "", false
+	}
+	return "http://" + r.Host, true
+}
+
+func (s *Server) startChatGPTCheck(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	origin, local := chatGPTLocalOrigin(r)
+	if !local || r.Header.Get("Origin") != origin {
+		writeErr(w, http.StatusForbidden, "Open ACTFEX using its local http://127.0.0.1 address.")
+		return
+	}
+	check := &s.chatGPTCheck
+	check.mu.Lock()
+	defer check.mu.Unlock()
+	now := time.Now()
+	for id, attempt := range check.attempts {
+		if !now.Before(attempt.expires) {
+			delete(check.attempts, id)
+		}
+	}
+	if len(check.attempts) >= maxChatGPTChecks {
+		writeErr(w, http.StatusTooManyRequests, "Too many ChatGPT connection checks. Try again in a few minutes.")
+		return
+	}
+	hostID, err := chatgptcheck.LocalHostID(check.dataDir)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "Could not prepare the local ChatGPT installation ID.")
+		return
+	}
+	id := uuid.NewString()
+	redirect := origin + chatGPTCallbackPath
+	registration, err := check.store.Registration()
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "Could not load the local ChatGPT registration.")
+		return
+	}
+	authURL, state, nonce, verifier := chatgptcheck.Begin(hostID, redirect, registration)
+	if check.attempts == nil {
+		check.attempts = make(map[string]*chatGPTAttempt)
+	}
+	check.attempts[id] = &chatGPTAttempt{
+		owner: sha256.Sum256([]byte(extractToken(r))),
+		state: state, nonce: nonce, verifier: verifier, redirect: redirect,
+		expires: now.Add(chatGPTCheckTTL),
+		result: chatGPTCheckResult{Status: "waiting"},
+		registration: registration,
+	}
+	writeJSON(w, http.StatusCreated, map[string]string{"id": id, "authorization_url": authURL})
+}
+
+func (s *Server) chatGPTCheckStatus(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	check := &s.chatGPTCheck
+	id := r.PathValue("id")
+	owner := sha256.Sum256([]byte(extractToken(r)))
+	check.mu.Lock()
+	attempt := check.attempts[id]
+	if attempt == nil || attempt.owner != owner {
+		check.mu.Unlock()
+		writeErr(w, http.StatusNotFound, "ChatGPT connection check not found.")
+		return
+	}
+	if !time.Now().Before(attempt.expires) {
+		delete(check.attempts, id)
+		check.mu.Unlock()
+		writeErr(w, http.StatusGone, "ChatGPT connection check expired. Start a new check.")
+		return
+	}
+	result := attempt.result
+	check.mu.Unlock()
+	writeJSON(w, http.StatusOK, result)
+}
+
+func chatGPTConnected(connection *chatgptcheck.Connection) chatGPTCheckResult {
+	result := chatGPTCheckResult{Status: "connected", Models: connection.Models, ExpiresAt: &connection.Expires}
+	if !connection.RefreshExpires.IsZero() {
+		result.RefreshExpiresAt = &connection.RefreshExpires
+	}
+	return result
+}
+
+func (s *Server) savedChatGPTConnection(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	if _, local := chatGPTLocalOrigin(r); !local {
+		writeErr(w, http.StatusForbidden, "Open ACTFEX using its local http://127.0.0.1 address.")
+		return
+	}
+	connection, err := s.chatGPTCheck.store.Current()
+	switch {
+	case errors.Is(err, chatgptcheck.ErrSignInRequired):
+		writeJSON(w, http.StatusOK, chatGPTCheckResult{Status: "failed", Error: err.Error()})
+	case errors.Is(err, os.ErrNotExist):
+		writeJSON(w, http.StatusOK, chatGPTCheckResult{Status: "disconnected"})
+	case err != nil:
+		writeErr(w, http.StatusBadGateway, "Could not restore or refresh the saved ChatGPT connection. Try again.")
+	default:
+		writeJSON(w, http.StatusOK, chatGPTConnected(connection))
+	}
+}
+
+func (s *Server) testChatGPTModel(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	origin, local := chatGPTLocalOrigin(r)
+	if !local || r.Header.Get("Origin") != origin {
+		writeErr(w, http.StatusForbidden, "Open ACTFEX using its local http://127.0.0.1 address.")
+		return
+	}
+	var input struct {
+		Model string
+		Manual bool
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 2048)).Decode(&input); err != nil {
+		writeErr(w, http.StatusBadRequest, "Select a ChatGPT model.")
+		return
+	}
+	input.Model = strings.TrimSpace(input.Model)
+	if input.Model == "" || (input.Manual && !chatgptcheck.ValidModelID(input.Model)) {
+		writeErr(w, http.StatusBadRequest, "Enter a valid ChatGPT model ID.")
+		return
+	}
+	connection, err := s.chatGPTCheck.store.Current()
+	if errors.Is(err, os.ErrNotExist) || errors.Is(err, chatgptcheck.ErrSignInRequired) {
+		writeErr(w, http.StatusGone, "ChatGPT connection expired or unavailable. Sign in again.")
+		return
+	}
+	if err != nil {
+		writeErr(w, http.StatusBadGateway, "Could not restore or refresh the saved ChatGPT connection. Try again.")
+		return
+	}
+	if !input.Manual && !connection.HasModel(input.Model) {
+		writeErr(w, http.StatusBadRequest, "Select a model available to the connected account.")
+		return
+	}
+	if err := connection.CheckModel(input.Model); err != nil {
+		writeErr(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, chatGPTCheckResult{Status: "passed", Model: input.Model, ExpiresAt: &connection.Expires})
+}
+
+func (s *Server) finishChatGPTCheck(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Referrer-Policy", "no-referrer")
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	origin, local := chatGPTLocalOrigin(r)
+	if !local {
+		http.NotFound(w, r)
+		return
+	}
+	if r.URL.RawQuery == "" {
+		fmt.Fprintln(w, "Return to the ACTFEX model settings tab for the connection check result. You can close this tab.")
+		return
+	}
+	query := r.URL.Query()
+	returnedState := query.Get("state")
+	check := &s.chatGPTCheck
+	check.mu.Lock()
+	for _, attempt := range check.attempts {
+		if attempt.result.Status != "waiting" || !time.Now().Before(attempt.expires) ||
+			attempt.redirect != origin+chatGPTCallbackPath ||
+			subtle.ConstantTimeCompare([]byte(attempt.state), []byte(returnedState)) != 1 {
+			continue
+		}
+		code, clientID := query.Get("code"), query.Get("client_id")
+		registration := attempt.registration
+		if clientID == "" {
+			clientID = registration.ClientID
+		}
+		nonce, verifier, redirect := attempt.nonce, attempt.verifier, attempt.redirect
+		attempt.state, attempt.nonce, attempt.verifier = "", "", ""
+		attempt.expires = time.Now().Add(chatGPTCheckTTL)
+		if registration.ClientID != "" && clientID != registration.ClientID {
+			attempt.result = chatGPTCheckResult{Status: "failed", Error: "OpenAI returned a different ChatGPT registration."}
+		} else if query.Get("error") != "" || code == "" || clientID == "" || clientID == chatgptcheck.DynamicClientID {
+			attempt.result = chatGPTCheckResult{Status: "failed", Error: "ChatGPT sign-in was declined or incomplete."}
+		} else {
+			attempt.result = chatGPTCheckResult{Status: "checking"}
+			go func() {
+				connection, err := chatgptcheck.Connect(code, clientID, redirect, verifier, nonce, registration.Subject)
+				if err == nil {
+					if saveErr := check.store.Save(connection); saveErr != nil {
+						err = errors.New("Could not save the encrypted ChatGPT connection locally.")
+					}
+				}
+				check.mu.Lock()
+				if err != nil {
+					attempt.result = chatGPTCheckResult{Status: "failed", Error: err.Error()}
+				} else {
+					attempt.result = chatGPTConnected(connection)
+				}
+				check.mu.Unlock()
+			}()
+		}
+		check.mu.Unlock()
+		http.Redirect(w, r, chatGPTCallbackPath, http.StatusSeeOther)
+		return
+	}
+	check.mu.Unlock()
+	http.Error(w, "This ChatGPT sign-in expired or is invalid. Start again from ACTFEX model settings.", http.StatusBadRequest)
+}

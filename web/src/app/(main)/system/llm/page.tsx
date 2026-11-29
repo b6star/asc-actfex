@@ -31,6 +31,7 @@ import type { LLMPoolMember, LLMPoolStatus, LLMProfile, LLMRetryOverride } from 
 import { cn } from "@/lib/utils";
 
 import { ProfileRetryFields, RetryPolicyPanel, ZERO_OVERRIDE } from "./_components/retry";
+import { ChatGPTCheckPanel } from "./_components/chatgpt-check";
 
 // The thinking switch (thinking.type) and the thinking effort (reasoning_effort) are two [independent] fields,
 // each set on its own — some APIs have no thinking field and activate thinking via the effort parameter alone, hence the decoupling.
@@ -56,11 +57,14 @@ const MAX_TOKENS_FIELD_HINTS: Record<string, string> = {
   anthropic: "Only selectable for the openai format. Anthropic's field name is fixed as max_tokens.",
   "openai-responses": "Only selectable for the openai format. The Responses API's field name is fixed as max_output_tokens.",
   ollama: "Only selectable for the openai format. Ollama's field name is fixed as max_tokens.",
+  chatgpt: "Only selectable for the openai format. The ChatGPT OAuth Responses API's field name is fixed as max_output_tokens.",
 };
 // LLM profile formats. The default in the create form is "anthropic"; "ollama" is the
-// keyless local-server format (base URL defaults to http://127.0.0.1:11434/v1).
-type ProfileFormat = "anthropic" | "openai" | "openai-responses" | "ollama";
+// keyless local-server format (base URL defaults to http://127.0.0.1:11434/v1); "chatgpt"
+// authenticates with the ChatGPT OAuth connection (no static key).
+type ProfileFormat = "anthropic" | "openai" | "openai-responses" | "ollama" | "chatgpt";
 const OLLAMA_DEFAULT_BASE_URL = "http://127.0.0.1:11434/v1";
+const CHATGPT_DEFAULT_BASE_URL = "https://api.openai.com/v1";
 const EFFORT_LEVELS: { value: string; label: string }[] = [
   { value: NONE, label: "Not sent (default)" },
   { value: "low", label: "low" },
@@ -81,7 +85,7 @@ function cooldownText(secs: number) {
 // records (with polling off no new records appear, so "healthy" = no known failure).
 type Health = { label: string; cls: string; hint?: string };
 function healthOf(p: LLMProfile, m?: LLMPoolMember): Health {
-  if (!p.api_key_hint && p.format !== "ollama") {
+  if (!p.api_key_hint && p.format !== "ollama" && p.format !== "chatgpt") {
     return {
       label: "No Key configured",
       cls: "border-muted-foreground/40 text-muted-foreground",
@@ -349,7 +353,10 @@ function ProfileSheet({
     if (!open) return;
     setName(profile?.name ?? "");
     setFormat(
-      profile?.format === "openai" || profile?.format === "openai-responses" || profile?.format === "ollama"
+      profile?.format === "openai" ||
+        profile?.format === "openai-responses" ||
+        profile?.format === "ollama" ||
+        profile?.format === "chatgpt"
         ? profile.format
         : "anthropic",
     );
@@ -442,9 +449,9 @@ function ProfileSheet({
         name: name.trim(),
         format,
         model: model.trim(),
-        base_url: baseUrl.trim(),
+        base_url: format === "chatgpt" && !baseUrl.trim() ? CHATGPT_DEFAULT_BASE_URL : baseUrl.trim(),
         proxy: proxy.trim(),
-        api_key: apiKey,
+        api_key: format === "chatgpt" ? "" : apiKey,
         rate_per_second: Number(rps) || 0,
         rate_per_minute: Number(rpm) || 0,
         context_window_k: Number(cw) || 0,
@@ -473,7 +480,9 @@ function ProfileSheet({
   }
 
   let keyPlaceholder = "sk-…";
-  if (format === "ollama") {
+  if (format === "chatgpt") {
+    keyPlaceholder = "not required — uses the ChatGPT OAuth connection";
+  } else if (format === "ollama") {
     keyPlaceholder = "optional — a local Ollama server runs keyless";
   } else if (keyHint) {
     keyPlaceholder = `Set (${keyHint}); leave empty to keep it`;
@@ -522,6 +531,7 @@ function ProfileSheet({
                   <SelectItem value="anthropic">Anthropic</SelectItem>
                   <SelectItem value="openai">OpenAI (Chat Completions)</SelectItem>
                   <SelectItem value="openai-responses">OpenAI (Responses API)</SelectItem>
+                  <SelectItem value="chatgpt">ChatGPT (OAuth)</SelectItem>
                   <SelectItem value="ollama">Ollama (local, no key needed)</SelectItem>
                 </SelectContent>
               </Select>
@@ -534,7 +544,9 @@ function ProfileSheet({
               <Input
                 id="p-model"
                 className="font-mono"
-                placeholder={format === "ollama" ? "llama3.2" : "claude-opus-4-8"}
+                placeholder={
+                  format === "chatgpt" ? "gpt-6-sol" : format === "ollama" ? "llama3.2" : "claude-opus-4-8"
+                }
                 value={model}
                 onChange={(e) => setModel(e.target.value)}
               />
@@ -580,7 +592,13 @@ function ProfileSheet({
             <Input
               id="p-base-url"
               className="font-mono"
-              placeholder={format === "ollama" ? OLLAMA_DEFAULT_BASE_URL : "https://api.openai.com/v1"}
+              placeholder={
+                format === "chatgpt"
+                  ? CHATGPT_DEFAULT_BASE_URL
+                  : format === "ollama"
+                    ? OLLAMA_DEFAULT_BASE_URL
+                    : "https://api.openai.com/v1"
+              }
               value={baseUrl}
               onChange={(e) => setBaseUrl(e.target.value)}
             />
@@ -632,18 +650,30 @@ function ProfileSheet({
             </p>
           </div>
 
-          <div className="grid gap-2">
-            <Label htmlFor="p-api-key">
-              {format === "ollama" ? "API Key (optional for Ollama)" : "API Key"}
-            </Label>
-            <Input
-              id="p-api-key"
-              type="password"
-              placeholder={keyPlaceholder}
-              value={apiKey}
-              onChange={(e) => setApiKey(e.target.value)}
-            />
-          </div>
+          {format === "chatgpt" ? (
+            <div className="grid gap-2 rounded-lg border border-dashed p-3">
+              <Label>ChatGPT OAuth connection</Label>
+              <p className="text-muted-foreground text-xs">
+                This profile authenticates with the ChatGPT OAuth connection instead of a static API key. Connect the account
+                once in the <b>ChatGPT</b> tab; the access token is refreshed automatically when it expires, so long tasks keep
+                running.
+              </p>
+              <Input type="password" placeholder={keyPlaceholder} value="" disabled readOnly />
+            </div>
+          ) : (
+            <div className="grid gap-2">
+              <Label htmlFor="p-api-key">
+                {format === "ollama" ? "API Key (optional for Ollama)" : "API Key"}
+              </Label>
+              <Input
+                id="p-api-key"
+                type="password"
+                placeholder={keyPlaceholder}
+                value={apiKey}
+                onChange={(e) => setApiKey(e.target.value)}
+              />
+            </div>
+          )}
 
           <div className="grid gap-4 sm:grid-cols-3">
             <div className="grid gap-2">
@@ -919,6 +949,7 @@ export default function LLMPage() {
       <Tabs defaultValue="profiles" className="flex-1">
         <TabsList>
           <TabsTrigger value="profiles">Model profiles</TabsTrigger>
+          <TabsTrigger value="chatgpt">ChatGPT</TabsTrigger>
           <TabsTrigger value="retry">Retry & backoff</TabsTrigger>
         </TabsList>
 
@@ -1020,6 +1051,9 @@ export default function LLMPage() {
 
         <TabsContent value="retry" className="mt-4">
           <RetryPolicyPanel />
+        </TabsContent>
+        <TabsContent value="chatgpt" className="mt-4">
+          <ChatGPTCheckPanel />
         </TabsContent>
       </Tabs>
 

@@ -1,0 +1,241 @@
+"use client";
+
+import { useEffect, useState } from "react";
+
+import { Button } from "@/components/ui/button";
+import { Card, CardContent } from "@/components/ui/card";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
+import { http } from "@/lib/api";
+
+type StartedCheck = { id: string; authorization_url: string };
+type CheckResult = {
+  status: "waiting" | "checking" | "connected" | "disconnected" | "passed" | "failed";
+  model?: string;
+  models?: { slug: string; display_name: string }[];
+  error?: string;
+  expires_at?: string;
+  refresh_expires_at?: string;
+};
+
+const endpoint = "/llm/chatgpt-check";
+const storageKey = "actfex-chatgpt-check-id";
+const manualModelOption = ":manual:";
+const expiryClock = new Intl.DateTimeFormat("en-US", {
+  timeZone: "Asia/Seoul",
+  year: "numeric",
+  month: "2-digit",
+  day: "2-digit",
+  hour: "2-digit",
+  minute: "2-digit",
+  hour12: true,
+});
+
+function TokenExpiry({ expiresAt, label }: { expiresAt: string; label: string }) {
+  const [now, setNow] = useState(Date.now);
+  useEffect(() => {
+    const timer = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, []);
+  const deadline = new Date(expiresAt);
+  const remaining = Math.max(0, Math.ceil((deadline.getTime() - now) / 60000));
+  const days = Math.floor(remaining / 1440);
+  const hours = Math.floor((remaining % 1440) / 60);
+  const minutes = remaining % 60;
+  const duration = [
+    days > 0 ? `${days} ${days === 1 ? "day" : "days"}` : "",
+    hours > 0 ? `${hours}h` : "",
+    minutes > 0 ? `${minutes}min` : "",
+  ].filter(Boolean).join(" ");
+  return (
+    <p className="text-sm text-muted-foreground">
+      {label} <time dateTime={expiresAt}>{expiryClock.format(deadline)} KST</time>
+      {" · "}{remaining > 0 ? `${duration} remaining` : "Expired"}
+    </p>
+  );
+}
+
+export function ChatGPTCheckPanel() {
+  const [attempt, setAttempt] = useState<StartedCheck>();
+  const [attemptId, setAttemptId] = useState<string>();
+  const [result, setResult] = useState<CheckResult>();
+  const [starting, setStarting] = useState(false);
+  const [model, setModel] = useState("");
+  const [manualModel, setManualModel] = useState("");
+  const [testing, setTesting] = useState(false);
+  const [testMessage, setTestMessage] = useState("");
+  const [loaded, setLoaded] = useState(false);
+  const [retry, setRetry] = useState(0);
+
+  useEffect(() => {
+    setAttemptId(sessionStorage.getItem(storageKey) ?? undefined);
+    setLoaded(true);
+  }, []);
+
+  useEffect(() => {
+    if (!loaded || starting) return;
+    const controller = new AbortController();
+    let timer: ReturnType<typeof setTimeout>;
+
+    async function poll(id?: string) {
+      try {
+        const path = id ? `${endpoint}/${encodeURIComponent(id)}` : endpoint;
+        const next = await http<CheckResult>(path, {
+          signal: controller.signal,
+        });
+        if (controller.signal.aborted) return;
+        setResult(next);
+        if (id && next.status === "connected") {
+          sessionStorage.removeItem(storageKey);
+          setAttemptId(undefined);
+        } else if (next.status === "waiting" || next.status === "checking" || next.status === "connected") {
+          timer = setTimeout(() => void poll(id), next.status === "connected" ? 30000 : 1500);
+        } else {
+          sessionStorage.removeItem(storageKey);
+        }
+      } catch (error) {
+        if (controller.signal.aborted) return;
+        sessionStorage.removeItem(storageKey);
+        if (id) setAttemptId(undefined);
+        setResult({ status: "failed", error: error instanceof Error ? error.message : "Connection check failed." });
+      }
+    }
+
+    void poll(attemptId);
+    return () => {
+      controller.abort();
+      clearTimeout(timer);
+    };
+  }, [attemptId, loaded, retry, starting]);
+
+  async function start() {
+    setStarting(true);
+    setAttempt(undefined);
+    setAttemptId(undefined);
+    setResult(undefined);
+    setModel("");
+    setManualModel("");
+    setTestMessage("");
+    sessionStorage.removeItem(storageKey);
+    try {
+      const next = await http<StartedCheck>(endpoint, { method: "POST" });
+      setResult({ status: "waiting" });
+      setAttempt(next);
+      setAttemptId(next.id);
+      sessionStorage.setItem(storageKey, next.id);
+    } catch (error) {
+      setResult({ status: "failed", error: error instanceof Error ? error.message : "Could not start ChatGPT sign-in." });
+    } finally {
+      setStarting(false);
+    }
+  }
+
+  const manual = model === manualModelOption;
+  const selectedModel = manual ? manualModel.trim() : model;
+
+  async function testModel() {
+    if (!selectedModel) return;
+    setTesting(true);
+    setTestMessage("");
+    try {
+      const response = await http<CheckResult>(`${endpoint}/test`, {
+        method: "POST",
+        body: JSON.stringify({ model: selectedModel, manual }),
+      });
+      setTestMessage(`Connection verified. Model: ${response.model}`);
+      setRetry((value) => value + 1);
+    } catch (error) {
+      setTestMessage(error instanceof Error ? error.message : "Model check failed.");
+    } finally {
+      setTesting(false);
+    }
+  }
+
+  const waiting = result?.status === "waiting";
+  const checking = result?.status === "checking";
+  const connected = result?.status === "connected";
+  return (
+    <Card>
+      <CardContent className="space-y-4 p-5">
+        <div className="space-y-1">
+          <h2 className="font-semibold">ChatGPT connection check</h2>
+          <p className="text-sm text-muted-foreground">
+            Sign in to list the models available to your ChatGPT account and test a model you choose.
+          </p>
+        </div>
+        {connected ? (
+          <div className="space-y-2">
+            {result.expires_at && <TokenExpiry expiresAt={result.expires_at} label="Access token expires" />}
+            {result.refresh_expires_at && (
+              <TokenExpiry expiresAt={result.refresh_expires_at} label="Refresh token expires (estimated)" />
+            )}
+            <Label htmlFor="chatgpt-check-model">Model</Label>
+            <select
+              id="chatgpt-check-model"
+              className="block w-full max-w-sm rounded-md border bg-background px-3 py-2 text-sm"
+              value={model}
+              disabled={testing}
+              onChange={(event) => {
+                setModel(event.target.value);
+                setTestMessage("");
+              }}
+            >
+              <option value="">Select a model</option>
+              {result.models?.map(({ slug, display_name }) => (
+                <option key={slug} value={slug}>{display_name || slug}</option>
+              ))}
+              <option value={manualModelOption}>Enter model ID manually</option>
+            </select>
+            {manual && (
+              <div className="max-w-sm space-y-1">
+                <Label htmlFor="chatgpt-manual-model">Model ID</Label>
+                <Input
+                  id="chatgpt-manual-model"
+                  value={manualModel}
+                  maxLength={256}
+                  autoComplete="off"
+                  spellCheck={false}
+                  disabled={testing}
+                  onChange={(event) => {
+                    setManualModel(event.target.value);
+                    setTestMessage("");
+                  }}
+                />
+              </div>
+            )}
+            <Button type="button" disabled={!selectedModel || testing} onClick={() => void testModel()}>
+              {testing ? "Checking model response…" : "Test selected model"}
+            </Button>
+            <Button type="button" variant="outline" disabled={testing} onClick={() => void start()}>
+              Reconnect ChatGPT
+            </Button>
+          </div>
+        ) : attempt && waiting ? (
+          <Button asChild>
+            <a data-oai-siwc-button="true" href={attempt.authorization_url} target="_blank" rel="noopener noreferrer">
+              Continue with ChatGPT
+            </a>
+          </Button>
+        ) : (
+          <Button type="button" disabled={!loaded || starting || checking} onClick={() => void start()}>
+            {starting ? "Preparing sign-in…" : "Check ChatGPT connection"}
+          </Button>
+        )}
+        {result?.status === "failed" && (
+          <Button type="button" variant="outline" onClick={() => {
+            setAttemptId(undefined);
+            setRetry((value) => value + 1);
+          }}>
+            Reload saved connection
+          </Button>
+        )}
+        <div className="text-sm" role="status">
+          {waiting && "Finish signing in and return to this tab."}
+          {checking && "Loading available models…"}
+          {connected && (testMessage || "ChatGPT connected.")}
+          {result?.status === "failed" && <span className="text-destructive">{result.error}</span>}
+        </div>
+      </CardContent>
+    </Card>
+  );
+}

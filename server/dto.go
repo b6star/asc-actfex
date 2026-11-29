@@ -30,6 +30,8 @@ func rawString(raw json.RawMessage) string {
 
 // ---- Task (frontend "Task") ---- created_at as RFC3339, plus a derived status.
 type TaskDTO struct {
+	CTFName string `json:"ctf_name,omitempty"`
+	FlagFormat string `json:"flag_format,omitempty"`
 	ID                 string             `json:"id"`
 	ExplorationID      int64              `json:"exploration_id"`
 	Name               string             `json:"name"` // optional task name; empty = unnamed
@@ -117,6 +119,8 @@ func taskDTO(t *Task, status string) TaskDTO {
 		ExplorationID:      t.ExpID,
 		Name:               lifecycle.Name,
 		CategoryID:         lifecycle.CategoryID,
+		CTFName: t.CTFName,
+		FlagFormat: t.FlagFormat,
 		CategoryName:       lifecycle.CategoryName,
 		Pinned:             lifecycle.PinnedAt > 0,
 		PinnedAt:           completedRFC(lifecycle.PinnedAt),

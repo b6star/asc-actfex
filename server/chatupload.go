@@ -46,6 +46,7 @@ type chatAttachment struct {
 func (s *Server) chatUpload(w http.ResponseWriter, r *http.Request) {
 	var sub string
 	taskScoped := false
+	var ctfName string
 	switch r.URL.Query().Get("scope") {
 	case "task":
 		sub = "tasks"
@@ -64,10 +65,12 @@ func (s *Server) chatUpload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if taskScoped {
-		if s.m.ResolveTask(id) == nil {
+		task := s.m.ResolveTask(id)
+		if task == nil {
 			writeErr(w, 404, "task not found")
 			return
 		}
+		ctfName = task.CTFName
 		if !s.engine.beginTaskOperation(id) {
 			writeErr(w, http.StatusConflict, "Task is being deleted; cannot upload attachments")
 			return
@@ -75,6 +78,7 @@ func (s *Server) chatUpload(w http.ResponseWriter, r *http.Request) {
 		defer s.engine.decInflight(id)
 	}
 	dir := filepath.Join(s.m.dir, sub, id, "uploads")
+	if taskScoped { dir = filepath.Join(db.TaskWorkspaceDir(s.m.dir, id, ctfName), "uploads") }
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		writeErr(w, 500, "failed to create directory: "+err.Error())
 		return

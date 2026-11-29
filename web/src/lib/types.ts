@@ -6,6 +6,8 @@ export type EngineMode = "exploring" | "paused" | "stalled" | "idle";
 
 export interface Task {
   id: string;
+  ctf_name?: string;
+  flag_format?: string;
   name?: string; // optional task name; empty/absent = untitled, display falls back to the description
   category_id?: number;
   category_name?: string;
@@ -634,6 +636,11 @@ export type ActivityKind =
   | "user"
   | "intent" // LLM-generated exploration objective leading a worker session (UI-synthesized)
   | "round" // planner round boundary marker (engine-emitted)
+  | "agent_start"
+  | "agent_end"
+  | "process_start"
+  | "process_output"
+  | "process_exit"
   | "usage" // live cumulative token usage (per model turn); not rendered
   | "llm_switch" // automatic/manual task-level LLM switch
   | "llm_failover" // task-level provider switch / chain exhaustion audit event
@@ -660,6 +667,9 @@ export interface Activity {
   detail?: string;
   metadata?: {
     llm_transition?: LLMTransition;
+    stream?: "stdout" | "stderr";
+    exit_code?: number;
+    truncated?: boolean;
   };
   source_task_id?: string;
   inherited?: boolean;
@@ -669,6 +679,17 @@ export interface Activity {
   output_tokens?: number;
   cache_read_tokens?: number;
   cache_write_tokens?: number;
+}
+
+export interface LiveAgent {
+  session: string;
+  worker: string;
+  intent_id?: string;
+  state: "running" | "finished" | "interrupted";
+  tool?: string;
+  started_at: string;
+  last_at: string;
+  ended_at?: string;
 }
 
 export interface LLMAuditProfile {
@@ -1041,7 +1062,7 @@ export interface NotificationDelivery {
 export interface LLMProfile {
   id: string;
   name: string;
-  format: "openai" | "anthropic" | "openai-responses" | "ollama";
+  format: "openai" | "anthropic" | "openai-responses" | "ollama" | "chatgpt";
   base_url?: string;
   proxy?: string;
   model: string;

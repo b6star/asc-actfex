@@ -142,7 +142,7 @@ func (s *Server) archiveTask(job *pgdb.TaskArchive) (runErr error) {
 		return pgdb.ErrTaskArchiveNotFound
 	}
 	_ = s.m.pg.UpdateTaskArchiveProgress(job.ID, "stage_files", 10)
-	fileStage, err := stageTaskArchiveFiles(s.m.dir, job.ID, taskID, task.ExplorationID)
+	fileStage, err := stageTaskArchiveFiles(s.m.dir, job.ID, taskID, task.ExplorationID, task.CTFName)
 	if err != nil {
 		return err
 	}
@@ -316,7 +316,11 @@ func (s *Server) restoreTaskArchivePayload(job *pgdb.TaskArchive, snapshot *pgdb
 		}
 	}
 	_ = s.m.pg.UpdateTaskArchiveProgress(job.ID, "restore_files", 55)
-	files, err := installTaskArchiveFiles(s.m.dir, extracted, strconv.FormatInt(job.TaskID, 10), job.ID)
+	var taskRows []struct { CTFName string `json:"ctf_name"` }
+	if err := json.Unmarshal(snapshot.Tables["tasks"], &taskRows); err != nil || len(taskRows) != 1 {
+		return pgdb.ErrTaskArchiveFormatMismatch
+	}
+	files, err := installTaskArchiveFiles(s.m.dir, extracted, strconv.FormatInt(job.TaskID, 10), job.ID, taskRows[0].CTFName)
 	if err != nil {
 		return err
 	}

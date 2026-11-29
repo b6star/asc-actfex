@@ -410,7 +410,7 @@ export default function MCPPage() {
                   </Badge>
                 ) : s.last_connect_ok === true ? (
                   <Badge variant="secondary" className="font-normal">
-                    ok {s.last_connect_at ? new Date(s.last_connect_at).toLocaleTimeString() : ""}
+                    ok {s.last_connect_at ? new Date(s.last_connect_at).toLocaleTimeString("en-US") : ""}
                   </Badge>
                 ) : (
                   <Badge variant="outline" className="text-muted-foreground font-normal">

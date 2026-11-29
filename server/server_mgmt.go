@@ -1873,6 +1873,17 @@ func (s *Server) pgSaveProfile(w http.ResponseWriter, r *http.Request) {
 	p := body.LLMProfile
 	p.APIKey = body.APIKey
 	p.Streaming = body.Streaming == nil || *body.Streaming
+	// ChatGPT OAuth profiles carry no static key (the runtime injects the rotating
+	// token from the encrypted connection store) and speak the Responses API, which
+	// names its output-cap field itself. Canonicalize the base URL so an empty value
+	// never reaches the provider.
+	if p.Format == "chatgpt" {
+		p.APIKey = ""
+		p.MaxTokensField = ""
+		if strings.TrimSpace(p.BaseURL) == "" {
+			p.BaseURL = agent.DefaultChatGPTBaseURL
+		}
+	}
 	// Output cap: negative values are meaningless, clamp to zero (= do not send the
 	// field). The field-name switch only matters for Chat Completions — anthropic and
 	// openai-responses hard-code their field names; storing it would only mislead later readers, so it is cleared for any non-openai format. Unknown values are cleared too, to avoid throwing DB CHECK errors at the user.
@@ -2075,8 +2086,9 @@ func (s *Server) pgListModels(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	provider := strings.TrimSpace(req.Provider)
-	// Ollama serves its model list keyless on the local server: no key gate.
-	if apiKey == "" && provider != "ollama" {
+	// Ollama serves its model list keyless on the local server, and ChatGPT uses
+	// the OAuth connection store: neither goes through the static-key gate.
+	if apiKey == "" && provider != "ollama" && provider != "chatgpt" {
 		msg := "no API Key provided"
 		if withheld {
 			msg = "no API Key provided: the saved key is only sent to the endpoint it was saved for; enter the key to list models from a different base URL or provider"
@@ -2132,6 +2144,29 @@ func (s *Server) pgListModels(w http.ResponseWriter, r *http.Request) {
 		if apiKey != "" {
 			hdr.Set("Authorization", "Bearer "+apiKey)
 		}
+		candidates = append(candidates, candidate{b + "/models", hdr})
+	case "chatgpt":
+		// OAuth-backed Responses API: list models with the rotating access token
+		// from the encrypted connection store instead of a static key.
+		if s.chatGPTCheck.store == nil {
+			writeJSON(w, 200, map[string]any{"ok": false, "error": "ChatGPT connection store is unavailable"})
+			return
+		}
+		conn, err := s.chatGPTCheck.store.Current()
+		if err != nil || conn.AccessToken == "" {
+			msg := "ChatGPT is not connected; connect it in the ChatGPT tab first"
+			if err != nil {
+				msg = "ChatGPT connection unavailable: " + err.Error()
+			}
+			writeJSON(w, 200, map[string]any{"ok": false, "error": msg})
+			return
+		}
+		if baseURL == "" {
+			baseURL = agent.DefaultChatGPTBaseURL
+		}
+		b := strings.TrimRight(strings.TrimSuffix(baseURL, "/responses"), "/")
+		hdr := http.Header{}
+		hdr.Set("Authorization", "Bearer "+conn.AccessToken)
 		candidates = append(candidates, candidate{b + "/models", hdr})
 	default: // anthropic
 		if baseURL == "" {

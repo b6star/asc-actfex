@@ -89,6 +89,7 @@ function groupSteps(steps: Activity[], chat: boolean): Group[] {
   const byToolId = new Map<string, Extract<Group, { type: "tool" }>>();
   for (const s of steps) {
     if (s.kind === "usage") continue; // live token-usage marker — not a rendered step
+    if (s.kind.startsWith("agent_") || s.kind.startsWith("process_")) continue;
     if (s.kind === "round") {
       out.push({ type: "round", key: s.seq, label: s.summary || "New round" }); // planner round boundary
       continue;
@@ -137,16 +138,16 @@ function ActivityTime({ ts }: { ts: string }) {
   return (
     <time
       dateTime={date.toISOString()}
-      title={date.toLocaleString("zh-CN")}
+      title={date.toLocaleString("en-US")}
       className="text-[10px] text-muted-foreground tabular-nums"
       suppressHydrationWarning
     >
-      {date.toLocaleString("zh-CN", {
+      {date.toLocaleString("en-US", {
         month: "2-digit",
         day: "2-digit",
         hour: "2-digit",
         minute: "2-digit",
-        hour12: false,
+        hour12: true,
       })}
     </time>
   );

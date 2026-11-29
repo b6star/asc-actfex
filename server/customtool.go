@@ -374,7 +374,11 @@ func (s *Server) runScriptTool(ctx context.Context, key string, execRaw json.Raw
 		}
 		sessionEnv = tc.Env
 	}
-	body, err := execPython(ctx, interp, key, spec.Code, params, workDir, sessionEnv, timeoutOr(spec.TimeoutMs, 120000))
+	toolUseID := ""
+	if tc != nil {
+		toolUseID = tc.ToolUseID
+	}
+	body, err := execPython(ctx, interp, key, spec.Code, params, workDir, sessionEnv, timeoutOr(spec.TimeoutMs, 120000), toolUseID)
 	if err != nil {
 		return actool.Errorf(err.Error()), nil
 	}
@@ -384,7 +388,7 @@ func (s *Server) runScriptTool(ctx context.Context, key string, execRaw json.Raw
 // execPython writes the code to a temp .py under workDir/.tools, runs it via interp
 // with the params JSON on stdin + scalar params mirrored to TOOL_<NAME> env, and
 // returns combined stdout+stderr (with a timeout/exit note). Standalone + testable.
-func execPython(ctx context.Context, interp, key, code string, params map[string]any, workDir string, sessionEnv []string, timeout time.Duration) (string, error) {
+func execPython(ctx context.Context, interp, key, code string, params map[string]any, workDir string, sessionEnv []string, timeout time.Duration, callIDs ...string) (string, error) {
 	toolsDir := filepath.Join(workDir, ".tools")
 	if err := os.MkdirAll(toolsDir, 0o755); err != nil {
 		return "", err
@@ -413,8 +417,14 @@ func execPython(ctx context.Context, interp, key, code string, params map[string
 	}
 	pj, _ := json.Marshal(params)
 	c.Stdin = bytes.NewReader(pj) // parameter JSON goes via stdin
-	out, err := c.CombinedOutput()
-	body := string(out)
+	var output bytes.Buffer
+	toolUseID := ""
+	if len(callIDs) > 0 {
+		toolUseID = callIDs[0]
+	}
+	finish := actool.ObserveProcess(ctx, toolUseID, c, &output)
+	err = finish(c.Run())
+	body := output.String()
 	if runCtx.Err() == context.DeadlineExceeded {
 		body += "\n... [terminated on timeout] ..."
 	} else if err != nil {

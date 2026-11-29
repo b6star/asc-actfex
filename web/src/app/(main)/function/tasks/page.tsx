@@ -148,6 +148,10 @@ function fmtBytes(n: number): string {
 // UPLOAD_MARKER labels the auto-appended block of uploaded-file paths inside the task
 // description, so re-uploads append under the same block instead of adding a new header.
 const UPLOAD_MARKER = "[Uploaded Files (Absolute Paths)]";
+const COMMON_REFERENCE_PATHS = [
+  "/app/data/common/AGENT.md",
+  "/app/data/common/REFERENCE.md",
+];
 
 // appendUploads folds newly-uploaded files' ABSOLUTE paths into the description as a
 // Read/Bash-friendly manifest — the worker opens them by path. Keeps one marked block:
@@ -221,13 +225,12 @@ function deleteSummary(result: DeleteTaskResult): string {
   return details.length > 0 ? `Task deleted (${details.join(", ")})` : "Task deleted";
 }
 
-// fmtDateTime renders a unix-seconds timestamp as a compact local date-time
-// (MM-DD HH:mm), or "—" when unset.
+// fmtDateTime renders a unix-seconds timestamp as a compact local date and time.
 function fmtDateTime(unix?: number): string {
   if (!unix || unix <= 0) return "—";
-  const d = new Date(unix * 1000);
-  const p = (n: number) => String(n).padStart(2, "0");
-  return `${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+  return new Date(unix * 1000).toLocaleString("en-US", {
+    month: "short", day: "numeric", hour: "numeric", minute: "2-digit", hour12: true,
+  });
 }
 
 const STATUS_OPTIONS: { value: TaskStatus; label: string }[] = [
@@ -1597,7 +1600,7 @@ function archiveDate(value?: string): string {
   if (!value) return "—";
   const date = new Date(value);
   if (Number.isNaN(date.getTime())) return "—";
-  return date.toLocaleString();
+  return date.toLocaleString("en-US");
 }
 
 function ArchiveDeleteDialog({
@@ -3075,6 +3078,9 @@ function CreateTaskSheet({
 }) {
   const [open, setOpen] = React.useState(false);
   const [name, setName] = React.useState("");
+  const [ctfName, setCTFName] = React.useState("");
+  const [flagFormat, setFlagFormat] = React.useState("");
+  const [recentCTFNames, setRecentCTFNames] = React.useState<string[]>([]);
   const [categoryID, setCategoryID] = React.useState<number | undefined>(undefined);
   const [description, setDescription] = React.useState("");
   const [goal, setGoal] = React.useState("");
@@ -3097,6 +3103,40 @@ function CreateTaskSheet({
   const draftIdRef = React.useRef<string>("");
   const fileInputRef = React.useRef<HTMLInputElement>(null);
   const sheetContentRef = React.useRef<HTMLDivElement>(null);
+
+  React.useEffect(() => {
+    try {
+      const saved: unknown = JSON.parse(localStorage.getItem("actfex.ctfNames") ?? "[]");
+      if (Array.isArray(saved)) {
+        setRecentCTFNames(saved.filter((item): item is string => typeof item === "string"));
+      }
+    } catch {
+      // Task creation is still available when browser storage is disabled.
+    }
+  }, []);
+
+  const knownCTFNames = Array.from(
+    new Map(
+      [...recentCTFNames, ...tasks.map((task) => task.ctf_name ?? "")]
+        .filter(Boolean)
+        .map((value) => [value.toLowerCase(), value] as const),
+    ).values(),
+  );
+
+  function changeCTFName(value: string) {
+    setCTFName(value);
+    const key = value.trim().toLowerCase();
+    if (key === ctfName.trim().toLowerCase()) return;
+
+    let latest: Task | undefined;
+    for (const task of tasks) {
+      if (!key || task.ctf_name?.trim().toLowerCase() !== key) continue;
+      if (!latest || Date.parse(task.created_at) > Date.parse(latest.created_at)) {
+        latest = task;
+      }
+    }
+    setFlagFormat(latest?.flag_format ?? "");
+  }
 
   // load LLM profiles once for the create-task profile picker.
   React.useEffect(() => {
@@ -3133,6 +3173,11 @@ function CreateTaskSheet({
   }
 
   async function createTask() {
+    const ctf = ctfName.trim();
+    if (!ctf) {
+      toast.error("Please enter a CTF name");
+      return;
+    }
     if (!description.trim() || !goal.trim()) {
       toast.error("Please fill in the description and goal");
       return;
@@ -3147,6 +3192,8 @@ function CreateTaskSheet({
       const heartbeatSec = Math.max(10, Math.floor(Number(heartbeatMin) || 10)) * 60; // minimum 10min, matching the backend's normalization
       await api.createTask({
         name: name.trim(),
+        ctfName: ctf,
+        flagFormat: flagFormat.trim(),
         categoryId: categoryID,
         description: description.trim(),
         goal: goal.trim(),
@@ -3165,6 +3212,15 @@ function CreateTaskSheet({
           .filter((c) => c.domain !== "" && c.username !== ""),
       });
       toast.success("Task created");
+      const next = [ctf, ...recentCTFNames.filter((item) => item.toLowerCase() !== ctf.toLowerCase())].slice(0, 50);
+      setRecentCTFNames(next);
+      try {
+        localStorage.setItem("actfex.ctfNames", JSON.stringify(next));
+      } catch {
+        // The saved task also supplies its CTF name to the picker.
+      }
+      setCTFName("");
+      setFlagFormat("");
       setName("");
       setCategoryID(undefined);
       setDescription("");
@@ -3227,6 +3283,30 @@ function CreateTaskSheet({
               portalContainer={sheetContentRef}
             />
             <div className="grid gap-2">
+              <Label htmlFor="ctf-name">CTF Name (required)</Label>
+              <Input
+                id="ctf-name"
+                list="ctf-name-options"
+                required
+                placeholder="Select or type a CTF name"
+                maxLength={80}
+                value={ctfName}
+                onChange={(e) => changeCTFName(e.target.value)}
+              />
+              <datalist id="ctf-name-options">
+                {knownCTFNames.map((value) => <option key={value} value={value} />)}
+              </datalist>
+            </div>
+            <div className="grid gap-2">
+              <Label htmlFor="flag-format">FLAG Format (optional)</Label>
+              <Input
+                id="flag-format"
+                placeholder="e.g. flag{...}"
+                value={flagFormat}
+                onChange={(e) => setFlagFormat(e.target.value)}
+              />
+            </div>
+            <div className="grid gap-2">
               <Label htmlFor="name">Name (optional)</Label>
               <Input
                 id="name"
@@ -3273,6 +3353,19 @@ function CreateTaskSheet({
                 >
                   {uploading ? <Loader2Icon className="animate-spin" /> : <PaperclipIcon />}
                   Upload files
+                </Button>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  onClick={() => setDescription((prev) => {
+                    const missing = COMMON_REFERENCE_PATHS.filter((path) => !prev.includes(path));
+                    if (!missing.length) return prev;
+                    const references = `Common references: ${missing.join(", ")}`;
+                    return [prev.trimEnd(), references].filter(Boolean).join("\n\n");
+                  })}
+                >
+                  Add common references
                 </Button>
                 <span className="text-muted-foreground text-xs">
                   {uploadCount > 0
