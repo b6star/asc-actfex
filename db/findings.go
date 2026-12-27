@@ -441,9 +441,14 @@ func (s *ExplorationStore) AddFindingFollowUpIntent(findingID, findingNodeID int
 	if err != nil {
 		return 0, Activity{}, err
 	}
+	intentSummary := DeriveNodeSummary(payload)
+	intentSummaryStatus := "current"
+	if intentSummary == "" {
+		intentSummaryStatus = "missing"
+	}
 	var intentID int64
-	if err := tx.QueryRow(`INSERT INTO exploration_nodes(exploration_id,kind,payload,priority,state,origin)
-		VALUES ($1,'intent',$2,10,'open','human') RETURNING id`, s.expID, raw).Scan(&intentID); err != nil {
+	if err := tx.QueryRow(`INSERT INTO exploration_nodes(exploration_id,kind,payload,summary,summary_status,priority,state,origin)
+		VALUES ($1,'intent',$2,$3,$4,10,'open','human') RETURNING id`, s.expID, raw, intentSummary, intentSummaryStatus).Scan(&intentID); err != nil {
 		return 0, Activity{}, err
 	}
 	if _, err := tx.Exec(`INSERT INTO exploration_anchors(node_id,asset_id)

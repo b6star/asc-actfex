@@ -1,0 +1,25 @@
+{
+  "files": {
+    "commands": ["file", "strings", "xxd", "binwalk", "exiftool", "7z", "unzip", "zip", "tar", "gzip", "bzip2", "xz", "zstd", "sqlite3", "jq"]
+  },
+  "image": {
+    "commands": ["exiftool", "pngcheck", "identify", "convert", "zbarimg", "tesseract"],
+    "ocr_languages": ["eng", "kor"],
+    "python_imports": {"Pillow": "PIL.Image"}
+  },
+  "forensics": {
+    "commands": ["mmls", "fsstat", "fls", "icat", "istat", "tshark", "capinfos", "pdfinfo", "pdftotext", "pdfimages", "exiftool", "sqlite3"]
+  },
+  "binary": {
+    "commands": ["file", "strings", "xxd", "objdump", "readelf", "nm", "gdb", "strace"],
+    "python_imports": {"pyelftools": "elftools.elf.elffile", "pefile": "pefile"}
+  },
+  "crypto": {
+    "commands": ["openssl", "base64", "xxd"],
+    "python_imports": {"pycryptodome": "Crypto.Cipher.AES"}
+  },
+  "web": {
+    "commands": ["curl", "wget", "jq", "playwright-cli"],
+    "python_imports": {"requests": "requests", "beautifulsoup4": "bs4"}
+  }
+}

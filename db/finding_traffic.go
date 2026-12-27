@@ -364,10 +364,16 @@ func RecordFindingTx(ctx context.Context, tx *sql.Tx, in RecordFindingInput, pre
 			return nil, errors.New("intent_id must be an intent of this task (intents of associated tasks are read-only)")
 		}
 	}
-	payload, _ := json.Marshal(map[string]any{"vulnclass": in.VulnClass, "name": in.Name, "severity": in.Severity, "summary": in.Summary, "evidence": map[string]any{"by": in.Worker, "poc": in.Evidence}})
+	payloadMap := map[string]any{"vulnclass": in.VulnClass, "name": in.Name, "severity": in.Severity, "summary": in.Summary, "evidence": map[string]any{"by": in.Worker, "poc": in.Evidence}}
+	payload, _ := json.Marshal(payloadMap)
+	summary := DeriveNodeSummary(payloadMap)
+	summaryStatus := "current"
+	if summary == "" {
+		summaryStatus = "missing"
+	}
 	out := &RecordedFinding{}
-	if err := tx.QueryRow(`INSERT INTO exploration_nodes(exploration_id,kind,payload,priority,state,origin)
-VALUES($1,'finding',$2,9,'confirmed',$3) RETURNING id`, in.ExplorationID, string(payload), in.Worker).Scan(&out.NodeID); err != nil {
+	if err := tx.QueryRow(`INSERT INTO exploration_nodes(exploration_id,kind,payload,summary,summary_status,priority,state,origin)
+VALUES($1,'finding',$2,$3,$4,9,'confirmed',$5) RETURNING id`, in.ExplorationID, string(payload), summary, summaryStatus, in.Worker).Scan(&out.NodeID); err != nil {
 		return nil, err
 	}
 	for _, asset := range in.AssetIDs {

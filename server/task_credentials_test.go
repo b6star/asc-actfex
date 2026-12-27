@@ -19,6 +19,7 @@ func TestTaskCredentialsFlow(t *testing.T) {
 		ID string `json:"id"`
 	}
 	resp := request("POST", "/api/tasks", `{
+		"ctf_name": "test",
 		"description": "credential flow test",
 		"goal": "Verify credential handling against the lab target at http://127.0.0.1:9/v1 and record the outcome.",
 		"credentials": [
@@ -31,6 +32,7 @@ func TestTaskCredentialsFlow(t *testing.T) {
 	}
 
 	resp = request("POST", "/api/tasks", `{
+		"ctf_name": "test",
 		"description": "credential flow test",
 		"goal": "Verify credential handling against the lab target at http://127.0.0.1:9/v1 and record the outcome.",
 		"credentials": [

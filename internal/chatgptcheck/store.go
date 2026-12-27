@@ -18,6 +18,7 @@ import (
 
 const credentialFormat = "ACTFEX ChatGPT connection v1"
 const recoveryFilename = "chatgpt-recovery-client-id"
+const pendingRegistrationFilename = "chatgpt-actfex-pending-client-id"
 
 var issuedClientID = regexp.MustCompile(`^oaiapp_[A-Za-z0-9_-]{1,128}$`)
 
@@ -35,47 +36,69 @@ func NewStore(keyDir string, serverKey []byte) *Store {
 	return &Store{path: filepath.Join(keyDir, "chatgpt-connection.enc"), key: derive.Sum(nil)}
 }
 
-func (s *Store) Save(connection *Connection) error {
+func (s *Store) Save(connection *Connection, replaceRegistration bool) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if err := s.write(connection); err != nil {
 		return err
 	}
 	s.pending = nil
+	pendingPath := filepath.Join(filepath.Dir(s.path), pendingRegistrationFilename)
+	if pending, err := os.ReadFile(pendingPath); err == nil && string(pending) == connection.ClientID {
+		_ = os.Remove(pendingPath)
+	}
 	recoveryPath := filepath.Join(filepath.Dir(s.path), recoveryFilename)
-	if seed, err := os.ReadFile(recoveryPath); err == nil && strings.TrimSpace(string(seed)) == connection.ClientID {
+	if seed, err := os.ReadFile(recoveryPath); err == nil && (replaceRegistration || strings.TrimSpace(string(seed)) == connection.ClientID) {
 		// A saved registration takes precedence even if cleanup cannot remove the seed.
 		_ = os.Remove(recoveryPath)
 	}
 	return nil
 }
 
-func (s *Store) Registration() (Registration, error) {
+// RememberRegistration retains the issued client ID before token exchange so
+// an interrupted sign-in can retry without registering another client.
+func (s *Store) RememberRegistration(clientID string) error {
+	if !issuedClientID.MatchString(clientID) {
+		return errors.New("OpenAI returned an invalid ChatGPT registration ID.")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	path := filepath.Join(filepath.Dir(s.path), pendingRegistrationFilename)
+	file, err := os.CreateTemp(filepath.Dir(path), ".chatgpt-registration-*.tmp")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(file.Name())
+	_, writeErr := file.WriteString(clientID)
+	if err := errors.Join(writeErr, file.Close()); err != nil {
+		return err
+	}
+	return os.Rename(file.Name(), path)
+}
+
+func (s *Store) Registration(replaceRegistration bool) (Registration, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	connection, err := s.read()
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return Registration{}, err
 	}
-	var registration Registration
-	if connection != nil {
-		registration = Registration{ClientID: connection.ClientID, Subject: connection.Subject}
-	}
-	seed, err := os.ReadFile(filepath.Join(filepath.Dir(s.path), recoveryFilename))
-	if errors.Is(err, os.ErrNotExist) {
-		return registration, nil
-	}
-	if err != nil {
+	pending, err := os.ReadFile(filepath.Join(filepath.Dir(s.path), pendingRegistrationFilename))
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return Registration{}, err
 	}
-	clientID := strings.TrimSpace(string(seed))
-	if !issuedClientID.MatchString(clientID) {
-		return Registration{}, errors.New("Invalid local ChatGPT recovery client ID.")
+	if issuedClientID.Match(pending) && (connection == nil || string(pending) != connection.ClientID) {
+		// The previous connection's subject belongs to a different client.
+		// Connect validates the new token against this client and its nonce.
+		return Registration{ClientID: string(pending), RequestConsent: true}, nil
 	}
-	if clientID == registration.ClientID && registration.Subject != "" {
-		return registration, nil
+	if connection == nil {
+		return Registration{}, nil
 	}
-	return Registration{ClientID: clientID, RequestConsent: true}, nil
+	if replaceRegistration {
+		return Registration{Subject: connection.Subject}, nil
+	}
+	return Registration{ClientID: connection.ClientID, Subject: connection.Subject}, nil
 }
 
 // Current restores the connection and refreshes an expired token before use.

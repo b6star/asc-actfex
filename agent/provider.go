@@ -59,6 +59,11 @@ type Config struct {
 	//   Mapped to top-level reasoning_effort for OpenAI, and to output_config.effort
 	//   for Anthropic.
 	ReasoningEffort string
+	// AccessProgram selects the OpenAI access program sent as
+	// access_programs.cyber on Responses API requests. "" omits the field (server
+	// default); "daybreak_blue" and "daybreak_red" enable OpenAI Daybreak for
+	// approved accounts; "standard" explicitly requests standard safeguards.
+	AccessProgram string
 	// Stream controls whether this profile uses the streaming (SSE) API. true (default)
 	// = streaming; false = true non-streaming (send stream:false, get the full JSON in
 	// one shot, via Provider.Complete). Non-streaming bypasses some gateways' broken
@@ -160,6 +165,26 @@ const DefaultOllamaBaseURL = "http://127.0.0.1:11434/v1"
 // falling back to OPENAI_API_KEY (which would silently ship a real cloud key
 // to the local server) and keeps the header stable.
 const ollamaPlaceholderKey = "ollama"
+
+// Access program values accepted by the OpenAI Responses API's
+// access_programs.cyber field. Daybreak Blue is for general-purpose models
+// (reduced refusals); Daybreak Red is required by cyber models.
+const (
+	AccessProgramStandard     = "standard"
+	AccessProgramDaybreakBlue = "daybreak_blue"
+	AccessProgramDaybreakRed  = "daybreak_red"
+)
+
+// NormalizeAccessProgram validates and canonicalizes an access_programs.cyber
+// value. An empty value is valid and means the field is omitted.
+func NormalizeAccessProgram(raw string) (string, bool) {
+	switch v := strings.ToLower(strings.TrimSpace(raw)); v {
+	case "", AccessProgramStandard, AccessProgramDaybreakBlue, AccessProgramDaybreakRed:
+		return v, true
+	default:
+		return "", false
+	}
+}
 
 // FormatChatGPT marks a profile authenticated by the local ChatGPT OAuth
 // connection instead of a static API key. On the wire it speaks OpenAI's
@@ -445,6 +470,7 @@ func (c Config) NewProvider() (llm.Provider, error) {
 	// effort, both, or neither.
 	lc.ThinkingType = c.ThinkingType
 	lc.ReasoningEffort = c.ReasoningEffort
+	lc.AccessProgram = strings.TrimSpace(c.AccessProgram)
 	// Field-name selection for the output cap (empty = use max_tokens). The cap's
 	// VALUE is not here: it travels per round with agentcore.Options.MaxTokens; the
 	// provider only decides which key to put it under.

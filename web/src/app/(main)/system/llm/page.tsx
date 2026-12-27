@@ -73,6 +73,12 @@ const EFFORT_LEVELS: { value: string; label: string }[] = [
   { value: "xhigh", label: "xhigh" },
   { value: "max", label: "max" },
 ];
+const DAYBREAK_OPTIONS: { value: string; label: string }[] = [
+  { value: NONE, label: "Off (default)" },
+  { value: "daybreak_blue", label: "Daybreak Blue (general-purpose models)" },
+  { value: "daybreak_red", label: "Daybreak Red (cyber models)" },
+  { value: "standard", label: "Standard safeguards" },
+];
 
 function cooldownText(secs: number) {
   if (secs <= 0) return "";
@@ -338,6 +344,7 @@ function ProfileSheet({
   const [streaming, setStreaming] = React.useState(true); // true = streaming (default); false = non-streaming
   const [maxTokens, setMaxTokens] = React.useState("0"); // per-reply output cap; 0 = not sent
   const [maxTokensField, setMaxTokensField] = React.useState(NONE); // which field name carries the cap; NONE = max_tokens
+  const [accessProgram, setAccessProgram] = React.useState(""); // ChatGPT OAuth Daybreak access program; empty = not sent
   const [sessionHeaderKey, setSessionHeaderKey] = React.useState(""); // custom session header name; empty = not sent
   const [userAgent, setUserAgent] = React.useState(""); // custom User-Agent; empty = keep the default UA
   const [retry, setRetry] = React.useState<LLMRetryOverride>(ZERO_OVERRIDE); // retry override for this profile; all 0 = follow the global
@@ -373,6 +380,7 @@ function ProfileSheet({
     setStreaming(profile?.streaming ?? true);
     setMaxTokens(String(profile?.max_tokens ?? 0));
     setMaxTokensField(fromStore(profile?.max_tokens_field));
+    setAccessProgram(profile?.access_program ?? "");
     setSessionHeaderKey(profile?.session_header_key ?? "");
     setUserAgent(profile?.user_agent ?? "");
     setRetry(profile?.retry ?? ZERO_OVERRIDE);
@@ -422,6 +430,7 @@ function ProfileSheet({
         streaming,
         sessionHeaderKey.trim(),
         userAgent.trim(),
+        format === "chatgpt" ? accessProgram : "",
       );
       // Show the reply too: only when the model demonstrably spoke is this the same as working inside a session.
       if (r.ok)
@@ -466,6 +475,7 @@ function ProfileSheet({
         max_tokens_field: format === "openai" ? toStore(maxTokensField) : "",
         session_header_key: sessionHeaderKey.trim(),
         user_agent: userAgent.trim(),
+        access_program: format === "chatgpt" ? accessProgram : "",
         retry,
       });
       if (isNew) toast.success(`Created: ${name.trim()} (use "Set as active" on its card to enable it)`);
@@ -659,6 +669,26 @@ function ProfileSheet({
                 running.
               </p>
               <Input type="password" placeholder={keyPlaceholder} value="" disabled readOnly />
+              <div className="grid gap-2 border-t pt-3">
+                <Label htmlFor="p-access-program">Daybreak access</Label>
+                <Select value={accessProgram || NONE} onValueChange={(v) => setAccessProgram(v === NONE ? "" : v)}>
+                  <SelectTrigger id="p-access-program" className="w-full">
+                    <SelectValue placeholder="Select Daybreak access" />
+                  </SelectTrigger>
+                  <SelectContent>
+                    {DAYBREAK_OPTIONS.map((o) => (
+                      <SelectItem key={o.value} value={o.value}>
+                        {o.label}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+                <p className="text-muted-foreground text-xs">
+                  Sends <code>access_programs.cyber</code> on every ChatGPT OAuth request. Use <b>Daybreak Blue</b> for
+                  general-purpose models (reduced refusals) or <b>Daybreak Red</b> for cyber models such as{" "}
+                  <code>gpt-6.2-cyber</code>. Requires an OpenAI-approved ChatGPT account.
+                </p>
+              </div>
             </div>
           ) : (
             <div className="grid gap-2">

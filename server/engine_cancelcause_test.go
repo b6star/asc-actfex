@@ -68,6 +68,26 @@ func TestControlWorkCarriesUserActionCause(t *testing.T) {
 	}
 }
 
+func TestWorkerPauseForOperatorCarriesWorkerAttribution(t *testing.T) {
+	e := NewEngine(nil)
+	ctx, cancel := context.WithCancelCause(t.Context())
+	defer cancel(nil)
+	e.registerWork(42, cancel)
+
+	if err := e.pauseWorkForOperator(ctx, 42, "work#2"); err != nil {
+		t.Fatal(err)
+	}
+	code, short, _, ok := agent.AbortReason(ctx)
+	if !ok || code != "work_paused_for_operator" || short != "Worker #2 paused this intent while waiting for operator input" {
+		t.Fatalf("unexpected interruption: %q %q", code, short)
+	}
+	action, complete := e.detachWork(42)
+	complete(nil)
+	if action != "pause" {
+		t.Fatalf("action=%q, want pause", action)
+	}
+}
+
 func TestControlWorkReturnsSettlementError(t *testing.T) {
 	e := NewEngine(nil)
 	ctx, cancel := context.WithCancelCause(context.Background())

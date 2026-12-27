@@ -138,7 +138,12 @@ type Engine struct {
 	steerMu  sync.Mutex
 	steerBox map[int64][]string
 
-	plannerRound sync.Map // taskID -> int, planner round counter (for UI round separators)
+	plannerRound  sync.Map // taskID -> int, planner round counter (for UI round separators)
+	decisionLocks sync.Map // taskID -> *sync.Mutex; serializes chat and automatic main decisions
+	reviewMu      sync.Mutex
+	reviewCancel  map[string]context.CancelCauseFunc
+	workerSlotMu  sync.Mutex
+	workerSlots   map[string]*workerAdmission
 
 	// Task-level timeout (see docs/task-timeout-and-settle-design.md):
 	settling     sync.Map // taskID -> bool, the task has entered the settlement sequence (stop dispatching/claiming intents)
@@ -152,6 +157,7 @@ type Engine struct {
 	// authoritative task-router). nil,nil means this task is deliberately unavailable
 	// (for example an exhausted failover chain) — there is no global-pair fallback.
 	resolve              func(t *Task) (*agent.Planner, *agent.Worker)
+	mainResolver         func(t *Task) *agent.MainAgent
 	resolveAuthoritative bool
 	// readiness reports whether a global LLM provider is configured — the signal behind
 	// Ready()/the llm_configured indicator. Wired once at startup; nil → not ready.
@@ -168,6 +174,93 @@ type workExecution struct {
 	cancel context.CancelCauseFunc
 	done   chan error
 	action string // user action: pause | cancel
+}
+
+type workerAdmission struct{ limit, active int }
+
+func (e *Engine) workerAdmission(taskID string) *workerAdmission {
+	if e.workerSlots == nil {
+		e.workerSlots = make(map[string]*workerAdmission)
+	}
+	if slot := e.workerSlots[taskID]; slot != nil {
+		return slot
+	}
+	limit := e.m.Workers()
+	if id, err := strconv.ParseInt(taskID, 10, 64); err == nil {
+		if persisted, err := e.m.pg.TaskWorkerLimit(id); err == nil && persisted > 0 && persisted < limit {
+			limit = persisted
+		}
+	}
+	slot := &workerAdmission{limit: limit}
+	e.workerSlots[taskID] = slot
+	return slot
+}
+
+func (e *Engine) reserveWorker(taskID string) bool {
+	e.workerSlotMu.Lock()
+	defer e.workerSlotMu.Unlock()
+	slot := e.workerAdmission(taskID)
+	if slot.active >= slot.limit {
+		return false
+	}
+	slot.active++
+	return true
+}
+
+func (e *Engine) releaseWorker(taskID string) {
+	e.workerSlotMu.Lock()
+	defer e.workerSlotMu.Unlock()
+	if slot := e.workerSlots[taskID]; slot != nil && slot.active > 0 {
+		slot.active--
+	}
+}
+
+// SetTaskWorkerLimit persists and immediately applies the task's dispatch cap.
+func (e *Engine) SetTaskWorkerLimit(taskID int64, limit int) error {
+	if limit < 1 || limit > e.m.Workers() {
+		return fmt.Errorf("worker limit must be between 1 and %d", e.m.Workers())
+	}
+	if err := e.m.pg.SetTaskWorkerLimit(taskID, limit); err != nil {
+		return err
+	}
+	id := strconv.FormatInt(taskID, 10)
+	e.workerSlotMu.Lock()
+	e.workerAdmission(id).limit = limit
+	e.workerSlotMu.Unlock()
+	if limit == 1 {
+		if task := e.m.ResolveTask(id); task != nil {
+			statuses, err := task.Store.TaskWorkerStatuses(context.Background())
+			if err == nil {
+				kept := false
+				for _, status := range statuses {
+					if status.State != "running" {
+						continue
+					}
+					if !kept {
+						kept = true
+						continue
+					}
+					if intentID, err := strconv.ParseInt(status.IntentID, 10, 64); err == nil {
+						_ = e.KillWork(intentID)
+					}
+				}
+			}
+		}
+	}
+	return nil
+}
+
+// CompleteTaskGoal applies a goal judgment made during a human main-agent turn.
+func (e *Engine) CompleteTaskGoal(taskID int64, reason string) error {
+	id := strconv.FormatInt(taskID, 10)
+	if err := e.m.SetTaskStatus(id, "done"); err != nil {
+		return err
+	}
+	if task := e.m.ResolveTask(id); task != nil {
+		e.emitActivity(task, db.Activity{Worker: "mainagent", Kind: "text", Summary: "Task goals met: " + reason})
+	}
+	e.cancelExec(id, agent.AbortGoalMet)
+	return nil
 }
 
 // nextPlannerRound returns the next planner round number for a task (1-based).
@@ -285,6 +378,11 @@ func (e *Engine) StopTask(taskID string) {
 	e.paused.Delete(taskID)
 	e.dropCnt.Delete(taskID)
 	e.plannerRound.Delete(taskID)
+	e.decisionLocks.Delete(taskID)
+	e.workerSlotMu.Lock()
+	delete(e.workerSlots, taskID)
+	e.workerSlotMu.Unlock()
+	e.setReviewCancel(taskID, nil)
 	e.settling.Delete(taskID)
 	e.deadline.Delete(taskID)
 	e.stamped.Delete(taskID)
@@ -437,29 +535,19 @@ func (e *Engine) ControlWork(ctx context.Context, intentID int64, action string)
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	e.workMu.Lock()
-	run := e.work[intentID]
-	if run == nil {
-		e.workMu.Unlock()
-		return fmt.Errorf("%w: intent %d currently has no running work (it may have finished or was never claimed)", errWorkControlConflict, intentID)
-	}
-	if run.action != "" {
-		e.workMu.Unlock()
-		return fmt.Errorf("%w: intent %d is executing the %s operation", errWorkControlConflict, intentID, run.action)
-	}
-	run.action = action
-	done := run.done
 	cause := error(agent.AbortWorkPausedByUser)
 	if action == "cancel" {
 		cause = agent.AbortWorkCancelledByUser
 	}
-	run.cancel(cause)
-	e.workMu.Unlock()
+	run, err := e.requestWorkControl(ctx, intentID, action, cause)
+	if err != nil {
+		return err
+	}
 
 	timer := time.NewTimer(workControlWaitTimeout)
 	defer timer.Stop()
 	select {
-	case err := <-done:
+	case err := <-run.done:
 		return err
 	case <-ctx.Done():
 		e.releaseWorkControl(intentID, run, action)
@@ -468,6 +556,30 @@ func (e *Engine) ControlWork(ctx context.Context, intentID int64, action string)
 		e.releaseWorkControl(intentID, run, action)
 		return fmt.Errorf("waiting for intent %d %s to settle: %w", intentID, action, context.DeadlineExceeded)
 	}
+}
+
+// A worker tool must return without waiting for its own run to settle.
+func (e *Engine) pauseWorkForOperator(ctx context.Context, intentID int64, workerName string) error {
+	_, err := e.requestWorkControl(ctx, intentID, "pause", agent.WorkPausedForOperator(workerName))
+	return err
+}
+
+func (e *Engine) requestWorkControl(ctx context.Context, intentID int64, action string, cause error) (*workExecution, error) {
+	e.workMu.Lock()
+	defer e.workMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	run := e.work[intentID]
+	if run == nil {
+		return nil, fmt.Errorf("%w: intent %d currently has no running work (it may have finished or was never claimed)", errWorkControlConflict, intentID)
+	}
+	if run.action != "" {
+		return nil, fmt.Errorf("%w: intent %d is executing the %s operation", errWorkControlConflict, intentID, run.action)
+	}
+	run.action = action
+	run.cancel(cause)
+	return run, nil
 }
 
 // releaseWorkControl drops only this caller's reservation after its wait is
@@ -708,6 +820,39 @@ func (e *Engine) SetAgentResolver(fn func(t *Task) (*agent.Planner, *agent.Worke
 	e.resolveAuthoritative = false
 }
 
+func (e *Engine) SetMainAgentResolver(fn func(t *Task) *agent.MainAgent) { e.mainResolver = fn }
+
+func (e *Engine) decisionLock(taskID string) *sync.Mutex {
+	v, _ := e.decisionLocks.LoadOrStore(taskID, &sync.Mutex{})
+	return v.(*sync.Mutex)
+}
+
+// InterruptReview gives a new human turn priority over a long automatic review.
+// Workers have independent contexts and are never interrupted here.
+func (e *Engine) InterruptReview(taskID string) bool {
+	e.reviewMu.Lock()
+	cancel := e.reviewCancel[taskID]
+	e.reviewMu.Unlock()
+	if cancel == nil {
+		return false
+	}
+	cancel(agent.AbortReviewPreempted)
+	return true
+}
+
+func (e *Engine) setReviewCancel(taskID string, cancel context.CancelCauseFunc) {
+	e.reviewMu.Lock()
+	if e.reviewCancel == nil {
+		e.reviewCancel = make(map[string]context.CancelCauseFunc)
+	}
+	if cancel == nil {
+		delete(e.reviewCancel, taskID)
+	} else {
+		e.reviewCancel[taskID] = cancel
+	}
+	e.reviewMu.Unlock()
+}
+
 // SetAuthoritativeAgentResolver installs a resolver whose nil result must not
 // fall through to the global provider. Task-level failover chains use this so a
 // fully exhausted chain cannot silently bypass its configured boundary.
@@ -815,16 +960,24 @@ func (e *Engine) quietSkipEdge(t *Task) bool {
 	return err == nil && active
 }
 
+func (e *Engine) quietSkipRound(src string, t *Task, triggers []agent.TriggerEvent) bool {
+	return src == "edge" && len(triggers) == 0 && t.PlanQuietMode && e.quietSkipEdge(t)
+}
+
 // plannerGateContext tags a planning round's context for the target gate: the
 // task, the "planner" lane (so an approval request raised from the round shows
 // inline in the planner transcript) and the approval scope. wait bounds how long
 // a gated call may wait for a human decision.
 func (e *Engine) plannerGateContext(ctx context.Context, t *Task, wait time.Duration) context.Context {
+	role := "planner"
+	if e.mainResolver != nil {
+		role = "mainagent"
+	}
 	emit := func(a db.Activity) {
-		a.Worker = "planner"
+		a.Worker = role
 		e.emitActivity(t, a)
 	}
-	ctx = intercept.WithTaskContext(ctx, t.ID, "planner", emit)
+	ctx = intercept.WithTaskContext(ctx, t.ID, role, emit)
 	return intercept.WithTargetScope(ctx, t.targetScope(wait))
 }
 
@@ -848,9 +1001,19 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 				break drain
 			}
 		}
+		decision := e.decisionLock(t.ID)
+		decision.Lock()
+		defer decision.Unlock()
 		planner, _ := e.snapshotFor(t)
 		if planner == nil {
 			return // idle until LLM configured
+		}
+		var main *agent.MainAgent
+		if e.mainResolver != nil {
+			main = e.mainResolver(t)
+			if main == nil {
+				return
+			}
 		}
 		if e.IsPaused(t.ID) {
 			return // user-paused: don't plan
@@ -898,8 +1061,8 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 		// they do not accumulate and let the heartbeat supervise; the next edge
 		// after a goal opens or closes, or once the frontier drains and all
 		// workers are idle, plans for real.
-		if src == "edge" && t.PlanQuietMode && e.quietSkipEdge(t) {
-			t.drainTriggers()
+		triggers := t.drainTriggers()
+		if e.quietSkipRound(src, t, triggers) {
 			log.Printf("[planner] task %s quiet: work in flight, goals unchanged, edge round skipped", t.ID)
 			return
 		}
@@ -917,16 +1080,34 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 		log.Printf("[planner] task %s planning… (trigger: %s)", t.ID, src)
 		// round marker: each Plan() is one planner round; emit a boundary so the
 		// UI can separate rounds in the transcript (kind='round').
-		e.emitActivity(t, db.Activity{Worker: "planner", Kind: "round",
-			Summary: fmt.Sprintf("Planning round %d", e.nextPlannerRound(t.ID))})
+		role := "planner"
+		if main != nil {
+			role = "mainagent"
+		}
+		e.emitActivity(t, db.Activity{Worker: role, Kind: "round",
+			Summary: fmt.Sprintf("Task review %d", e.nextPlannerRound(t.ID))})
 		// what fired this round (worker done / finding; may be several — debounce
 		// coalesces a burst; empty for time/heartbeat wakes).
-		triggers := t.drainTriggers()
 		taskIDInt, _ := strconv.ParseInt(t.ID, 10, 64)
 		pctx := e.budgetRoundCtx(e.plannerGateContext(ectx, t, intercept.DefaultTargetWaitBound), t, false)
+		reviewCtx, stopReview := context.WithCancelCause(pctx)
+		if main != nil {
+			e.setReviewCancel(t.ID, stopReview)
+		}
 		e.BeginLLMCall(t.ID)
-		met, reason, err := planner.Plan(pctx, taskIDInt, e.m.assets, t.Store, t.Goal, triggers, t.TargetGuard.Hooks(), emit)
+		var met bool
+		var reason string
+		var err error
+		if main != nil {
+			met, reason, err = main.Review(reviewCtx, taskIDInt, e.m.assets, t.Store, t.Goal, triggers, t.TargetGuard.Hooks(), emit)
+		} else {
+			met, reason, err = planner.Plan(reviewCtx, taskIDInt, e.m.assets, t.Store, t.Goal, triggers, t.TargetGuard.Hooks(), emit)
+		}
 		e.EndLLMCall(t.ID)
+		if main != nil {
+			e.setReviewCancel(t.ID, nil)
+		}
+		stopReview(nil)
 		switch {
 		case err != nil && ectx.Err() == nil:
 			log.Printf("[planner] task %s planning error: %v", t.ID, err)
@@ -1072,7 +1253,15 @@ func (e *Engine) workerLoop(ctx context.Context, t *Task, name string) {
 		if !e.beginTaskOperation(t.ID) {
 			return
 		}
+		if !e.reserveWorker(t.ID) {
+			e.decInflight(t.ID)
+			if sleepCtx(ctx, 800*time.Millisecond) {
+				return
+			}
+			continue
+		}
 		claimed := e.runWorkerStep(ctx, t, name, worker)
+		e.releaseWorker(t.ID)
 		e.decInflight(t.ID)
 		if !claimed && sleepCtx(ctx, 800*time.Millisecond) {
 			return
@@ -1227,6 +1416,7 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 			return true
 		}
 		log.Printf("[worker %s] task %s intent #%d stopped, waiting for cancel cleanup", name, t.ID, intent.ID)
+		e.recordWorkerReport(t, intent, name, "cancelled", workCause)
 		e.touch(t.ID)
 		return true
 	}
@@ -1253,6 +1443,7 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 			log.Printf("[worker %s] task %s intent #%d failed to persist the timeout-settlement state: %v", name, t.ID, intent.ID, err)
 		}
 		log.Printf("[worker %s] task %s intent #%d ended by task-timeout settlement (exhausted), wrote back %s", name, t.ID, intent.ID, wrote)
+		e.recordWorkerReport(t, intent, name, "exhausted", context.Cause(ectx))
 		e.touch(t.ID)
 		return true
 	}
@@ -1263,6 +1454,7 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 			log.Printf("[worker %s] task %s intent #%d failed to persist the terminal stop: %v", name, t.ID, intent.ID, err)
 		}
 		log.Printf("[worker %s] task %s intent #%d cancelled because the task completed (stopped)", name, t.ID, intent.ID)
+		e.recordWorkerReport(t, intent, name, "stopped", context.Cause(ectx))
 		e.touch(t.ID)
 		return true
 	}
@@ -1272,6 +1464,7 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 			log.Printf("[worker %s] task %s intent #%d failed to persist the planner stop: %v", name, t.ID, intent.ID, err)
 		}
 		log.Printf("[worker %s] task %s intent #%d killed (stopped)", name, t.ID, intent.ID)
+		e.recordWorkerReport(t, intent, name, "stopped", workCause)
 		e.touch(t.ID)
 		t.Notify()
 		return true
@@ -1305,6 +1498,9 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 		}
 	}
 	log.Printf("[worker %s] task %s intent #%d finished: %s (wrote back %s)", name, t.ID, intent.ID, state, wrote)
+	if stateErr == nil {
+		e.recordWorkerReport(t, intent, name, state, err)
+	}
 	e.touch(t.ID)
 	t.NotifyDone(intent.ID) // results changed the graph -> wake the planner (with the just-finished intent id)
 	return true
@@ -1315,9 +1511,8 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 // itself (never through 'open'), so the pool, which only claims 'open', can never
 // race it; the "at most one run per intent" invariant still holds because winning
 // the CAS is the sole entry and work[intentID] was cleared when the pause settled.
-// Because it does not compete for a frontier slot, a user message continues the
-// worker immediately even when all pool slots are busy (mirroring how the
-// main-agent chat handler starts its run directly). The spawned goroutine owns one
+// It still reserves a task worker slot, so a one-worker task cannot accidentally
+// run a detached human-message worker beside an active pool worker. The spawned goroutine owns one
 // task-operation admission for the whole run and roots its context at ctx (pass the
 // server root, never the HTTP request, so a disconnect cannot strand the run while
 // task pause/delete/shutdown still stops it). Returns an error if the run could not
@@ -1336,6 +1531,15 @@ func (e *Engine) runDetachedIntent(ctx context.Context, t *Task, intentID int64,
 	if worker == nil {
 		return fmt.Errorf("worker not ready yet")
 	}
+	if !e.reserveWorker(t.ID) {
+		return fmt.Errorf("task worker limit reached; wait for the running worker to finish")
+	}
+	releaseSlot := true
+	defer func() {
+		if releaseSlot {
+			e.releaseWorker(t.ID)
+		}
+	}()
 	node, err := t.Store.GetNode(intentID)
 	if err != nil {
 		return err
@@ -1358,7 +1562,9 @@ func (e *Engine) runDetachedIntent(ctx context.Context, t *Task, intentID int64,
 	uid := intentID
 	e.emitActivity(t, db.Activity{NodeID: &uid, Worker: "user", Kind: "user", Summary: message, Detail: message})
 	release = false // ownership of the admission passes to the goroutine
+	releaseSlot = false
 	go func() {
+		defer e.releaseWorker(t.ID)
 		defer e.decInflight(t.ID)
 		e.runIntent(ctx, t, "chat", worker, node, token, requestID, agentMessage)
 	}()

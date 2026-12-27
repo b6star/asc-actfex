@@ -126,11 +126,16 @@ func (s *ExplorationStore) AddDigest(payload map[string]any, memberIDs []int64) 
 		return 0, err
 	}
 	defer tx.Rollback()
+	summary := DeriveNodeSummary(payload)
+	summaryStatus := "current"
+	if summary == "" {
+		summaryStatus = "missing"
+	}
 	var id int64
 	if err := tx.QueryRow(`
-INSERT INTO exploration_nodes(exploration_id, kind, payload, priority, state, origin)
-VALUES ($1, $2, $3, 0, $4, 'compactor') RETURNING id`,
-		s.expID, KindDigest, string(raw), StateDigestActive).Scan(&id); err != nil {
+INSERT INTO exploration_nodes(exploration_id, kind, payload, summary, summary_status, priority, state, origin)
+VALUES ($1, $2, $3, $4, $5, 0, $6, 'compactor') RETURNING id`,
+		s.expID, KindDigest, string(raw), summary, summaryStatus, StateDigestActive).Scan(&id); err != nil {
 		return 0, err
 	}
 	for _, m := range memberIDs {

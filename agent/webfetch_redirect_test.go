@@ -105,7 +105,7 @@ func fetchInputJSON(u string) string {
 // hooks never check it here, and the pinned dialer (step 2.1) connects only to
 // a pinned target.
 func TestWebFetchRedirectCheckWiredOnEveryAgentKind(t *testing.T) {
-	for _, kind := range []string{"worker", "planner", "mainagent", "chat"} {
+	for _, kind := range []string{"worker", "planner", "chat"} {
 		t.Run(kind, func(t *testing.T) {
 			f := newHookReachFixture(t)
 			d := testDB(t)

@@ -22,14 +22,16 @@ import (
 // assets, judges whether the task goal is met, and emits 0..N exploration intents
 // into the frontier. It is the sole intent generator.
 type Planner struct {
+	unifiedMain       bool // compatibility runner owned by MainAgent in task runtime
 	findingRecorder   FindingRecorder
 	prov              llm.Provider
 	model             string
-	tx                *transcript.Store                      // raw LLM conversation persistence (nil = off)
-	window            int                                    // context window in tokens (for compaction)
-	windowFn          func() int                             // optional dynamic task-chain minimum
-	maxTurns          int                                    // max agent turns per run (0 = unlimited)
-	killWork          func(intentID int64) error             // engine callback to terminate a running work (nil = off)
+	tx                *transcript.Store          // raw LLM conversation persistence (nil = off)
+	window            int                        // context window in tokens (for compaction)
+	windowFn          func() int                 // optional dynamic task-chain minimum
+	maxTurns          int                        // max agent turns per run (0 = unlimited)
+	killWork          func(intentID int64) error // engine callback to terminate a running work (nil = off)
+	setWorkerLimit    func(taskID int64, limit int) error
 	steerWork         func(intentID int64, msg string) error // engine callback to steer a running work mid-run (nil = off)
 	proxyAddr         string                                 // recording proxy for WebFetch (empty = direct)
 	proxyCACert       string                                 // recording proxy's CA cert path (HTTPS verify)
@@ -55,6 +57,8 @@ type Planner struct {
 func NewPlanner(prov llm.Provider, model, workDir string, tx *transcript.Store, window, maxTurns int) *Planner {
 	return &Planner{prov: prov, model: model, workDir: workDir, tx: tx, window: window, maxTurns: maxTurns, todos: map[int64]*actool.TodoStore{}}
 }
+
+func (p *Planner) SetUnifiedMain() { p.unifiedMain = true }
 
 func (p *Planner) SetCompactionWindowResolver(fn func() int) { p.windowFn = fn }
 
@@ -127,7 +131,8 @@ func (p *Planner) todoFor(expID int64) *actool.TodoStore {
 
 // SetKillWork wires the engine's per-work terminate callback so the planner's
 // kill_work tool can stop a single running worker.
-func (p *Planner) SetKillWork(fn func(intentID int64) error) { p.killWork = fn }
+func (p *Planner) SetKillWork(fn func(intentID int64) error)             { p.killWork = fn }
+func (p *Planner) SetWorkerLimit(fn func(taskID int64, limit int) error) { p.setWorkerLimit = fn }
 
 // SetSteerWork wires the engine's per-work steering callback so the planner's
 // steer_work tool can inject a mid-run course-correction into a running worker.
@@ -467,14 +472,19 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	// compaction. Synchronous part is cheap (a few queries); the LLM compaction
 	// runs in a detached goroutine so it never adds latency to this round.
 	p.compactor.OnPlannerRound(ctx, ts)
-	tsx := NewToolSet(ts, "planner")
+	role := "planner"
+	if p.unifiedMain {
+		role = "mainagent"
+	}
+	tsx := NewToolSet(ts, role)
 	tsx.SetFindingRecorder(p.findingRecorder)
 	if as != nil {
 		tsx.SetAssetStore(as, as.Companies())
 	}
 	tsx.SetTaskID(taskID)
 	tsx.SetCoverageEnabled(as == nil || as.CoverageEnabled(taskID))
-	tsx.killWork = p.killWork   // enable kill_work tool (nil = unavailable)
+	tsx.killWork = p.killWork // enable kill_work tool (nil = unavailable)
+	tsx.setWorkerLimit = p.setWorkerLimit
 	tsx.steerWork = p.steerWork // enable steer_work tool (nil = unavailable)
 	if origin, _ := ts.OriginFactID(); origin > 0 {
 		tsx.SetOwnerNode(origin) // planner-side anchors default to the task root (origin fact)
@@ -482,8 +492,19 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	// Domain tools + the basic default tool set (Read/Write/Edit/MultiEdit/LS/Glob/Grep/Bash).
 	// When the asset-coverage feature is off, drop add_task_scope/list_untested_assets (not in the prompt).
 	base := append(tsx.DropCoverageTools(tsx.PlannerTools()), actool.DefaultTools()...)
+	if p.unifiedMain {
+		base = tsx.DropCoverageTools(tsx.MainAgentTools())
+	}
 	ctx = WithRunInfo(ctx, RunInfo{TaskID: taskID, ExplorationID: explorationID(ts)})
-	tools, def, cleanup := AugmentTools(WithToolQuery(ctx, plannerToolQuery(goal, triggers)), "planner", base)
+	toolCtx := WithToolQuery(ctx, plannerToolQuery(goal, triggers))
+	var tools []actool.CoreTool
+	var def DeferredInfo
+	var cleanup func()
+	if p.unifiedMain {
+		tools, def, cleanup = CoordinationTools(toolCtx, base)
+	} else {
+		tools, def, cleanup = AugmentTools(toolCtx, role, base)
+	}
 	defer cleanup()
 	// The key situation (just-finished intents + the pre-fetched full graph) goes into
 	// [this round's user input] (see input below); the system prompt keeps only the
@@ -493,7 +514,41 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	// risk). situational is spliced into input below.
 	// One envelope (one fresh nonce) per user message (#124, F3).
 	env := newDataEnvelope()
+	// Dedicated full graph read model: one consistent snapshot of the current
+	// task's complete Asset Graph + Exploration Graph + CTF records, all worker
+	// statuses and all unreviewed structured reports. Any read/reference failure
+	// aborts the normal planning call before the model is invoked.
+	snapshot, snapErr := ts.TaskGraphSnapshot(ctx, taskID, db.GraphReadOptions{})
+	planTaskID := int64(0)
+	if snapshot != nil {
+		planTaskID = snapshot.RealTaskID
+	}
+	if snapErr != nil {
+		recordPlannerFailure(ctx, ts, planTaskID, snapshot, 0, 0, snapErr)
+		return false, "", snapErr
+	}
+	if planTaskID <= 0 {
+		// Exploration-only callers (unit fixtures with no tasks row) have no
+		// task-scoped report/plan storage; still run the normal plan call.
+		planTaskID = 0
+	}
+	reports, err := ts.UnreviewedReports(ctx, planTaskID)
+	if err != nil {
+		recordPlannerFailure(ctx, ts, planTaskID, snapshot, 0, 0, err)
+		return false, "", err
+	}
+	statuses, err := ts.TaskWorkerStatuses(ctx)
+	if err != nil {
+		recordPlannerFailure(ctx, ts, planTaskID, snapshot, 0, 0, err)
+		return false, "", err
+	}
+	currentPlan, err := ts.CurrentPlannerPlan(ctx, planTaskID)
+	if err != nil {
+		recordPlannerFailure(ctx, ts, planTaskID, snapshot, 0, 0, err)
+		return false, "", err
+	}
 	situational := plannerSituational(triggers, storeTriggerLookup(ts), tsx.graphOverviewData(), env)
+	situational += renderPlannerGraphContext(snapshot, statuses, reports, currentPlan, env)
 	if attemptHistory := tsx.plannerChallengeAttempts(ctx); attemptHistory != "" {
 		situational += "\n\n" + env.wrap("ctf_attempts", attemptHistory)
 	}
@@ -520,6 +575,15 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	taskDir := ensureRunDir(p.workDir, taskID, 0, ctfName)
 	ctx = intercept.WithReviewContext(ctx, taskDir, intercept.ReviewBackground{})
 	sysBody := plannerSystem(goal, p.workDir, taskDir) + p.lessonsBlock
+	if p.unifiedMain {
+		sysBody = mainAgentSystem(goal, p.workDir, taskDir) + "\nThis is an automatic event review. Inspect the fresh situation, review completed worker results and running work, decide whether to steer/stop work or create nonduplicate intents, and judge goal completion. Workers execute all analysis. Do not answer a user message in this round.\n" + p.lessonsBlock
+	}
+	for _, tool := range tools {
+		if tool.Name() == "lookup_ctf_tools" {
+			sysBody += "\nDo not routinely look up or pass along CTF tool lists. Only if a tool choice matters and is unclear, or a worker reports a tooling gap, use lookup_ctf_tools for the relevant category. If useful, name just the relevant command or Python import and its purpose in that worker's add_intent summary or steer_work message. Never create an intent solely for tool discovery.\n"
+			break
+		}
+	}
 	flagFormat, err := ts.TaskFlagFormat()
 	if err != nil {
 		return false, "", err
@@ -537,21 +601,28 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	// MaxDuration to the remainder so a running planning round enters wrap-up when the
 	// task hits its deadline (timeout → task-timeout prompt; turns → per-run prompt).
 	maxDur, clamped := clampMaxDuration(tc.DeadlineUnix, 0)
-	settle := wrapupSettlement("planner", nil)
+	settle := wrapupSettlement(role, nil)
 	if tc.DeadlineUnix > 0 {
-		settle = wrapupSettlementForTask("planner", nil, clamped)
+		settle = wrapupSettlementForTask(role, nil, clamped)
+	}
+	if p.unifiedMain {
+		settle = wrapupSettlementForMainReview(tc.DeadlineUnix > 0 && clamped)
+	}
+	decisionTools := withWebFetch(ctx, tools, p.proxyAddr, p.proxyCACert)
+	if p.unifiedMain {
+		decisionTools = tools
 	}
 	opts := agentcore.Options{
 		Provider:        p.prov,
 		SystemPrompt:    system,
 		DynamicBoundary: boundary,
-		Tools:           withWebFetch(ctx, tools, p.proxyAddr, p.proxyCACert), // WebFetch: route through the recording proxy for traceability; load the proxy CA to verify MITM-re-signed HTTPS certs; every redirect hop is gated
+		Tools:           decisionTools,
 		DeferredTools:   def.Deferred,
 		UnlockSet:       def.Unlock,
 		PermissionMode:  permission.ModeBypass,
 		// Web search (optional). ddgs needs no key; brave-free needs BraveKey; tavily needs TavilyKey.
 		// WebSearchProxy is a dedicated egress proxy (http/https/socks5), unrelated to the traffic-recording MITM proxy; empty = direct.
-		EnableWebSearch:       p.webSearch.Enabled,
+		EnableWebSearch:       p.webSearch.Enabled && !p.unifiedMain,
 		WebSearchBackend:      p.webSearch.Backend,
 		BraveSearchAPIKey:     p.webSearch.BraveKey,
 		TavilySearchAPIKey:    p.webSearch.TavilyKey,
@@ -584,10 +655,16 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	}
 	if p.tx != nil { // persist raw LLM conversation; one accumulating file per task's planner
 		opts.Transcript = p.tx
-		opts.SessionID = fmt.Sprintf("exp%d-planner", ts.ID())
+		opts.SessionID = fmt.Sprintf("exp%d-%s-review", ts.ID(), role)
+		if !p.unifiedMain {
+			opts.SessionID = fmt.Sprintf("exp%d-planner", ts.ID())
+		}
 	}
 	// Experimental: when on, noa takes over context compression (archives persist under <workDir>/noa/<SessionID>).
-	noaSession := fmt.Sprintf("exp%d-planner", ts.ID())
+	noaSession := fmt.Sprintf("exp%d-%s-review", ts.ID(), role)
+	if !p.unifiedMain {
+		noaSession = fmt.Sprintf("exp%d-planner", ts.ID())
+	}
 	enableNoa(&opts, p.noaEnabledFn, p.workDir, noaSession, noaWarn(noaSession))
 	// The situation (just-finished intents + the full graph) is now spliced into this
 	// round's user input (see input below). The user message also carries the
@@ -608,17 +685,71 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 			lead = "This round is a **scheduled patrol (heartbeat)** wake-up, and there are currently **no open or running intents at all** — no worker is running and no direction is queued; exploration has stalled. You **must** produce one or more new intents this round that advance toward the goal and **don't duplicate** existing ones (producing 0 intents is not allowed); first judge from the situation below whether the goal is met, and if not, add directions immediately:"
 		}
 	}
+	if p.unifiedMain {
+		lead = "The main agent was woken by a worker, graph, hint, or scheduled review. Inspect the current task state and decide whether to steer existing work, create a genuinely new direction, prove a goal, or report a concrete blocker."
+	}
 	input := plannerRoundInput(lead, situational, renderPlannerTodos(opts.Todos.List()), goal, constraints)
+	if p.unifiedMain {
+		input = lead + situational + "\n\nAs the main agent, review worker results and decide the next useful action. Reuse or steer active work before creating a new intent. If no materially new direction exists, state the blocker rather than repeating completed work. Every new intent should include goal_id and a stable direction_key where known.\n" + renderPlannerTodos(opts.Todos.List()) + plannerGoalAnchor(goal, constraints)
+	}
 	// MaxDuration now interrupts an in-flight tool at the wall-clock deadline and
 	// enters wrap-up in place (on the live ctx), so a stuck single round no longer
 	// bypasses wrap-up — no external hard-ctx backstop needed. ctx carries only
 	// pause / kill / shutdown.
-	_, _, err = captureRun(ctx, opts, input,
+	inputBytes := int64(len(input))
+	for _, seg := range system {
+		inputBytes += int64(len(seg))
+	}
+	inputTokens := estimatePlannerInputTokens(system, input)
+	var providerIn, providerOut int
+	finalText, _, runErr := captureRun(ctx, opts, input,
 		func(r db.Activity) {
+			if r.Kind == "result" {
+				if r.InputTokens != nil {
+					providerIn = *r.InputTokens
+				}
+				if r.OutputTokens != nil {
+					providerOut = *r.OutputTokens
+				}
+			}
 			if emit != nil {
-				r.Worker = "planner" // planner activity has no intent_id (it generates them)
+				r.Worker = role
 				emit(r)
 			}
 		})
-	return tsx.GoalMet, tsx.Reason, err
+	if runErr != nil {
+		// A failed call never acknowledges reports or replaces the current plan;
+		// the failed round itself records graph size, input estimate and error.
+		recordPlannerFailure(ctx, ts, planTaskID, snapshot, inputBytes, inputTokens, runErr)
+		return false, "", runErr
+	}
+	unresolved, holds := plannerReportFollowups(reports)
+	reportIDs := make([]int64, 0, len(reports))
+	for _, report := range reports {
+		reportIDs = append(reportIDs, report.ID)
+	}
+	_, stale, saveErr := ts.SavePlannerRound(ctx, db.SavePlanInput{
+		TaskID:               planTaskID,
+		Status:               "saved",
+		Decision:             finalText,
+		GraphRevision:        snapshot.Revision,
+		InstructionVersion:   snapshot.InstructionVersion,
+		NodeCount:            len(snapshot.Nodes),
+		EdgeCount:            len(snapshot.Edges),
+		InputBytes:           inputBytes,
+		InputTokensEst:       inputTokens,
+		ProviderInputTokens:  providerIn,
+		ProviderOutputTokens: providerOut,
+		ReportIDs:            reportIDs,
+		Unresolved:           unresolved,
+		HoldReasons:          holds,
+	})
+	if saveErr != nil {
+		recordPlannerFailure(ctx, ts, planTaskID, snapshot, inputBytes, inputTokens, saveErr)
+		return false, "", saveErr
+	}
+	if stale {
+		return false, "", fmt.Errorf("planner plan discarded: stale instruction version")
+	}
+	return tsx.GoalMet, tsx.Reason, nil
 }

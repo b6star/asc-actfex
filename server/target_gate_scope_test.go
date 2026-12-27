@@ -323,7 +323,10 @@ func TestEveryAgentKindCarriesTargetScope(t *testing.T) {
 			task.TargetGuard = recorder
 			got := site.run(t, task)
 			onTarget, onMain := auditedTools(recorder), auditedTools(task.Guard)
-			if site.targetOnly && (len(onTarget) != 1 || onTarget[0] != "LS" || len(onMain) != 0) {
+			if site.name == "main-agent turn" && (len(onTarget) != 0 || len(onMain) != 0) {
+				t.Fatalf("main agent must not expose LS: TargetGuard=%v Guard=%v", onTarget, onMain)
+			}
+			if site.name != "main-agent turn" && site.targetOnly && (len(onTarget) != 1 || onTarget[0] != "LS" || len(onMain) != 0) {
 				t.Fatalf("tool calls seen by TargetGuard=%v Guard=%v, want one LS on TargetGuard only", onTarget, onMain)
 			}
 			if !site.targetOnly && (len(onMain) != 1 || onMain[0] != "LS" || len(onTarget) != 0) {

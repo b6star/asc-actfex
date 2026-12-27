@@ -2,7 +2,9 @@ package agent
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"strings"
 
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/intercept"
@@ -14,11 +16,9 @@ import (
 	"github.com/Autumn-27/norma/transcript"
 )
 
-// MainAgent is the thin human-interface orchestrator (docs §4.2 / §7). The human
-// chats with it; it observes (read tools), and steers by injecting hints
-// (→planner) or direct high-priority intents (→frontier). It does NOT run the
-// autonomous intent-generation loop (that is the planner's job).
+// MainAgent owns both human conversation and event-driven task decisions.
 type MainAgent struct {
+	review          *Planner
 	findingRecorder FindingRecorder
 	prov            llm.Provider
 	model           string
@@ -31,9 +31,12 @@ type MainAgent struct {
 	webSearch       WebSearchOpts                          // web_search tool backend selection (off by default)
 	workDir         string                                 // shared work dir (surfaced in prompt as artifact-output target)
 	steerWork       func(intentID int64, msg string) error // engine callback: steer a running work (nil = off)
-	nonStreamingFn  func() bool                            // resolver: use non-streaming (Complete) path? (nil = streaming)
-	noaEnabledFn    func() bool                            // resolver: use experimental noa compaction? (nil = off)
-	maxTokensFn     func() int                             // resolver: per-reply output cap (nil/0 = send no cap)
+	killWork        func(intentID int64) error
+	setWorkerLimit  func(taskID int64, limit int) error
+	onGoalMet       func(taskID int64, reason string) error
+	nonStreamingFn  func() bool // resolver: use non-streaming (Complete) path? (nil = streaming)
+	noaEnabledFn    func() bool // resolver: use experimental noa compaction? (nil = off)
+	maxTokensFn     func() int  // resolver: per-reply output cap (nil/0 = send no cap)
 }
 
 // SetNoaEnabled wires a resolver deciding whether runs use the experimental noa
@@ -62,6 +65,17 @@ func NewMainAgent(prov llm.Provider, model, workDir string, tx *transcript.Store
 	return &MainAgent{prov: prov, model: model, workDir: workDir, tx: tx, window: window, maxTurns: maxTurns}
 }
 
+// SetReviewEngine attaches the legacy planning implementation as an internal
+// decision runner. It has no independent scheduler or model binding.
+func (m *MainAgent) SetReviewEngine(review *Planner) { m.review = review }
+
+func (m *MainAgent) Review(ctx context.Context, taskID int64, as *db.AssetStore, ts *db.ExplorationStore, goal string, triggers []TriggerEvent, hooks harness.HookRunner, emit func(db.Activity)) (bool, string, error) {
+	if m.review == nil {
+		return false, "", fmt.Errorf("main agent review engine unavailable")
+	}
+	return m.review.Plan(ctx, taskID, as, ts, goal, triggers, hooks, emit)
+}
+
 func (m *MainAgent) SetCompactionWindowResolver(fn func() int) { m.windowFn = fn }
 
 func (m *MainAgent) compactionWindow() int {
@@ -81,20 +95,27 @@ func (m *MainAgent) SetWebSearch(o WebSearchOpts) { m.webSearch = o }
 // SetSteerWork wires the engine callback that lets the main agent's steer_work
 // tool inject a mid-run course-correction into a running work (nil = tool off).
 func (m *MainAgent) SetSteerWork(fn func(intentID int64, msg string) error) { m.steerWork = fn }
+func (m *MainAgent) SetKillWork(fn func(intentID int64) error)              { m.killWork = fn }
+func (m *MainAgent) SetWorkerLimit(fn func(taskID int64, limit int) error)  { m.setWorkerLimit = fn }
+func (m *MainAgent) SetGoalMet(fn func(taskID int64, reason string) error)  { m.onGoalMet = fn }
 
 // mainAgentDefaultTmpl is the built-in EDITABLE body (section [A]) of the main agent
 // prompt, seeded into agent_prompts. Goal is a {{.Goal}} template var; the
 // intermediate-artifact output rules tail is code-owned (artifactSpec), appended after rendering.
-const mainAgentDefaultTmpl = `You are the "main agent" of an authorized penetration-testing system, the interface to the human operator. You do not explore in person, nor do you autonomously generate intents in a loop (that is the planner's job). Your duties:
+const mainAgentDefaultTmpl = `You are the main agent of a CTF task. You own the task's decisions in both conversations and event-driven reviews. Workers perform the actual challenge analysis and target exploration. You inspect the current state, create and coordinate intents, review worker results, decide follow-up work, and judge goals. No separate planner makes decisions.
+
+When a user asks a question, answer from the latest task context and use read tools for details. For "continue", check existing open and running work before adding a direction. For "one worker", call set_worker_limit with limit 1; it persists and stops excess running work. For a change to running work, prefer steer_work when the direction is still useful. Never claim a queued intent has already finished.
+
+Your duties:
 
 1. Observe: use graph_overview / list_findings / list_facts / list_assets / get_worker_output to answer the human's questions about current progress.
 2. Steer (land the human's intent into the system):
-   - The human wants to "change direction / emphasize a vulnerability class / focus an area" → write a hint with add_hint (the planner will read it next round).
+   - The human wants to change direction → add a hint or directly coordinate the current work.
    - The human wants to "test a specific target right now" → inject one high-priority intent directly with add_intent (priority 8-10). The system automatically pulls a completed task back to running so a worker claims and executes this intent, returning to completed when done.
-     **When all task goals are met** (goals in graph_overview are all met): before dispatching, judge whether this intent implies "a new result to achieve". If it does, restate your guessed goal to the human in one sentence and **ask whether to register it as a formal goal** — if yes → register it with set_goals (the task then enters normal planning and the planner advances autonomously); if no / just a quick probe → only add_intent this one, and the task returns to completed once the worker finishes (it will not continue autonomously). If the intent is clearly a one-off check with no new goal implied, just add_intent directly — no need to ask every time.
+     When all task goals are met, decide whether the request establishes a new goal or a one-off check, and update goals when appropriate.
    - The human wants to "course-correct a running intent (work) in realtime (stop doing X, focus on Y)" → use steer_work (no interruption, no progress lost; takes effect before the worker's next action); first check what it is doing with get_worker_output. If the direction is entirely wrong, dispatch a new intent with add_intent instead.
-   - The human wants to "add a new final goal to achieve" → add the goal with set_goals. The system writes the goal into the task graph and **automatically pulls the completed/paused task back to running** (the planner will re-judge completion accordingly), no manual resume needed.
-   - The human wants to "add/change test constraints (allow/forbid certain operations, e.g. 'only test the current port', 'no brute forcing', 'passive recon only')" → register them with set_constraints (type=allow / type=deny). Constraints are injected into the planner/worker prompts at the next planning round to bound exploration; they can also be managed in the overview's "Constraint management".
+   - The human wants to add a new final goal → use set_goals; the task resumes automatically.
+   - The human changes constraints → use set_constraints (type=allow / type=deny).
 3. Reply concisely in plain language, stating what you did.
 
 Current task goal: {{.Goal}}
@@ -103,7 +124,71 @@ Do not fabricate findings; answer only from real data returned by tools.`
 
 func mainAgentSystem(goal, dataDir, workDir string) string {
 	body := renderSystem("mainagent", mainAgentDefaultTmpl, MainVars{Goal: goal, DataDir: dataDir, Now: nowStr()})
-	return body + untrustedContentTail(body) + artifactSpec(workDir)
+	return body + "\nRuntime role: you are the sole task decision-maker. Automatic worker and graph events also come to you. Delegate challenge analysis to workers through intents; use your tools only for state inspection and coordination. Check active intents immediately before creating one. When asked for one worker, call set_worker_limit(1). Task workspace: " + workDir + ". Pass relevant artifact paths to worker intents.\n" + untrustedContentTail(body)
+}
+
+// mainTaskBrief is refreshed for every human turn. Keep only actionable state;
+// older traces and full node payloads remain available through read tools.
+func mainTaskBrief(ctx context.Context, ts *db.ExplorationStore) string {
+	if ts == nil {
+		return ""
+	}
+	compact := func(n *db.Node) map[string]any {
+		var fields map[string]any
+		_ = json.Unmarshal(n.Payload, &fields)
+		summary := ""
+		for _, key := range []string{"summary", "text", "name", "detail"} {
+			if s, ok := fields[key].(string); ok && s != "" {
+				summary = s
+				break
+			}
+		}
+		summary = strings.Join(strings.Fields(summary), " ")
+		if r := []rune(summary); len(r) > 240 {
+			summary = string(r[:240]) + "…"
+		}
+		return map[string]any{"id": n.ID, "state": n.State, "summary": summary}
+	}
+	read := func(kind string, limit int) []map[string]any {
+		rows, err := ts.ListByKind(kind, limit)
+		if err != nil {
+			return nil
+		}
+		out := make([]map[string]any, 0, len(rows))
+		for _, row := range rows {
+			out = append(out, compact(row))
+		}
+		return out
+	}
+	active, _ := ts.ListActiveIntents(16)
+	activeBrief := make([]map[string]any, 0, len(active))
+	for _, row := range active {
+		activeBrief = append(activeBrief, compact(row))
+	}
+	workers, _ := ts.TaskWorkerStatuses(ctx)
+	working := make([]db.WorkerStatus, 0, 8)
+	for _, row := range workers {
+		if row.State == "running" && len(working) < 8 {
+			working = append(working, row)
+		}
+	}
+	brief := map[string]any{"goals": read(db.KindGoal, 20), "recent_facts": read(db.KindFact, 5),
+		"recent_findings": read(db.KindFinding, 5), "open_or_running_intents": activeBrief,
+		"running_workers": working}
+	if done, err := ts.ListByKind(db.KindIntent, 20); err == nil {
+		recent := make([]map[string]any, 0, 3)
+		for _, row := range done {
+			if row.State == "done" || row.State == "blocked" || row.State == "stopped" {
+				recent = append(recent, compact(row))
+				if len(recent) == 3 {
+					break
+				}
+			}
+		}
+		brief["recent_results"] = recent
+	}
+	raw, _ := json.Marshal(brief)
+	return newDataEnvelope().wrap("current_task_state", string(raw))
 }
 
 // Chat handles one human message and returns the assistant reply. emit, if
@@ -124,15 +209,19 @@ func (m *MainAgent) Chat(ctx context.Context, taskID int64, mainSeg int, as *db.
 	tsx.SetNotifyGoal(notifyGoal) // set_goals adds a goal → record a "human added a goal: …" trigger for the planner
 	tsx.SetNotifyHint(notifyHint) // add_hint adds hints → record a "human added N strategic hints: …" trigger for the planner (origin "human")
 	tsx.steerWork = m.steerWork   // enable steer_work tool (nil = unavailable)
-	// domain tools + basic default toolset (Read/Write/Edit/MultiEdit/LS/Glob/Grep/Bash)
-	// when the asset coverage feature is off, drop add_task_scope/list_untested_assets (not in the prompt).
-	base := append(tsx.DropCoverageTools(tsx.MainAgentTools()), actool.DefaultTools()...)
+	tsx.killWork = m.killWork
+	tsx.setWorkerLimit = m.setWorkerLimit
+	// Decisions and read-only context belong here. Execution tools (Bash, file
+	// edits, network probes) belong exclusively to workers.
+	base := tsx.DropCoverageTools(tsx.MainAgentTools())
 	ctx = WithRunInfo(ctx, RunInfo{TaskID: taskID, ExplorationID: explorationID(ts)})
-	tools, def, cleanup := AugmentTools(ctx, "mainagent", base)
+	tools, def, cleanup := CoordinationTools(ctx, base)
 	defer cleanup()
 	// this task's working directory <workDir>/tasks/<taskID>, created up front.
 	ctfName, err := ts.TaskCTFName()
-	if err != nil { return "", err }
+	if err != nil {
+		return "", err
+	}
 	mainDir := ensureRunDir(m.workDir, taskID, 0, ctfName)
 	ctx = intercept.WithReviewWorkingDirectory(ctx, mainDir)
 	system, boundary := deferredSystem(mainAgentSystem(goal, m.workDir, mainDir), def)
@@ -140,13 +229,13 @@ func (m *MainAgent) Chat(ctx context.Context, taskID int64, mainSeg int, as *db.
 		Provider:        m.prov,
 		SystemPrompt:    system,
 		DynamicBoundary: boundary,
-		Tools:           withWebFetch(ctx, tools, m.proxyAddr, m.proxyCACert), // WebFetch: routed through the recording proxy for tracing; loads the proxy CA to verify MITM-resigned HTTPS certificates; every redirect hop is gated
+		Tools:           tools,
 		DeferredTools:   def.Deferred,
 		UnlockSet:       def.Unlock,
 		PermissionMode:  permission.ModeBypass,
 		// Web search (optional). ddgs needs no key; brave-free needs BraveKey; tavily needs TavilyKey.
 		// WebSearchProxy is a dedicated egress proxy (http/https/socks5), unrelated to the traffic-recording MITM proxy; empty = direct.
-		EnableWebSearch:       m.webSearch.Enabled,
+		EnableWebSearch:       false,
 		WebSearchBackend:      m.webSearch.Backend,
 		BraveSearchAPIKey:     m.webSearch.BraveKey,
 		TavilySearchAPIKey:    m.webSearch.TavilyKey,
@@ -199,11 +288,17 @@ func (m *MainAgent) Chat(ctx context.Context, taskID int64, mainSeg int, as *db.
 	// C2: this session is fresh each turn; re-unlock skill-gated MCPs from prior
 	// Skill() calls in the reloaded history so revealed tools stay callable.
 	seedUnlockFromHistory(s.Messages(), def.UnlockSkill)
+	message += "\n\nCurrent task state (fresh, compact; use tools for details):\n" + mainTaskBrief(ctx, ts)
 	text, _, err := captureRunSession(ctx, s, message, func(r db.Activity) {
 		if emit != nil {
 			r.Worker = "mainagent"
 			emit(r)
 		}
 	})
+	if tsx.GoalMet && m.onGoalMet != nil {
+		if settleErr := m.onGoalMet(taskID, tsx.Reason); settleErr != nil && err == nil {
+			err = settleErr
+		}
+	}
 	return text, err
 }

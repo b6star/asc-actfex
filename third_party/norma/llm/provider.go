@@ -126,6 +126,11 @@ type Config struct {
 	// Ignored by the Anthropic and Responses formats, which name the field
 	// themselves ("max_tokens" / "max_output_tokens").
 	MaxTokensField string
+	// AccessProgram selects the OpenAI access program sent as
+	// "access_programs":{"cyber":"..."} on FormatOpenAIResponses requests.
+	// "" omits the field (server default); typical values are "daybreak_blue",
+	// "daybreak_red" and "standard". Ignored by other wire formats.
+	AccessProgram string
 
 	limiter *rateLimiter // built from RateLimit by NewProvider; shared via the provider
 }

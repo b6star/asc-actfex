@@ -26,19 +26,26 @@ type openaiResponsesProvider struct{ cfg Config }
 // ---- request ----
 
 type orReq struct {
-	Model           string        `json:"model"`
-	Instructions    string        `json:"instructions,omitempty"`
-	Input           []orInputItem `json:"input"`
-	Tools           []orTool      `json:"tools,omitempty"`
-	MaxOutputTokens int           `json:"max_output_tokens,omitempty"`
-	Reasoning       *orReasoning  `json:"reasoning,omitempty"`
-	Temperature     *float64      `json:"temperature,omitempty"`
-	Stream          bool          `json:"stream"`
-	Store           bool          `json:"store"`
+	Model           string           `json:"model"`
+	Instructions    string           `json:"instructions,omitempty"`
+	Input           []orInputItem    `json:"input"`
+	Tools           []orTool         `json:"tools,omitempty"`
+	MaxOutputTokens int              `json:"max_output_tokens,omitempty"`
+	Reasoning       *orReasoning     `json:"reasoning,omitempty"`
+	AccessPrograms  *orAccessProgram `json:"access_programs,omitempty"`
+	Temperature     *float64         `json:"temperature,omitempty"`
+	Stream          bool             `json:"stream"`
+	Store           bool             `json:"store"`
 }
 
 type orReasoning struct {
 	Effort string `json:"effort"`
+}
+
+// orAccessProgram carries the OpenAI Daybreak/cyber access program selection.
+// Only sent when configured; "cyber" is the only program documented today.
+type orAccessProgram struct {
+	Cyber string `json:"cyber"`
 }
 
 // orInputItem is a union: a message (Role+Content string, no Type) or a typed
@@ -76,6 +83,9 @@ func (p *openaiResponsesProvider) buildBody(req CompletionRequest, stream bool) 
 	// send it only when configured.
 	if req.Thinking != "disabled" && p.cfg.ReasoningEffort != "" {
 		body.Reasoning = &orReasoning{Effort: p.cfg.ReasoningEffort}
+	}
+	if p.cfg.AccessProgram != "" {
+		body.AccessPrograms = &orAccessProgram{Cyber: p.cfg.AccessProgram}
 	}
 	for _, t := range req.Tools {
 		body.Tools = append(body.Tools, orTool{Type: "function", Name: t.Name, Description: t.Description, Parameters: t.InputSchema})

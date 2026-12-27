@@ -29,6 +29,11 @@ func (s *Server) launchTask(t *Task, seedText string, seedFirstIntent bool) {
 	if !s.engine.beginTaskOperation(t.ID) {
 		return
 	}
+	// Register supplied files before any planner/worker run. Review reads still
+	// retry the same idempotent operation for legacy or interrupted creations.
+	if taskID, err := strconv.ParseInt(t.ID, 10, 64); err == nil {
+		s.syncUploadedChallengeArtifacts(s.ctx, t, taskID)
+	}
 	s.seed(t, seedText)
 	if seedFirstIntent {
 		s.seedFirstIntent(t)

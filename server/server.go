@@ -178,11 +178,17 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 	// that router through Agent bindings and then the global provider, so adding a
 	// first chain to a running task takes effect on its very next LLM call.
 	s.engine.SetAuthoritativeAgentResolver(func(t *Task) (*agent.Planner, *agent.Worker) {
-		if !s.taskRuntimeAvailable(t, "planner", "worker") {
+		if !s.taskRuntimeAvailable(t, "mainagent", "worker") {
 			return nil, nil
 		}
 		b := s.agentsForTask(t)
 		return b.pl, b.wk
+	})
+	s.engine.SetMainAgentResolver(func(t *Task) *agent.MainAgent {
+		if !s.taskRuntimeAvailable(t, "mainagent", "worker") {
+			return nil
+		}
+		return s.agentsForTask(t).main
 	})
 	// Global readiness (Ready()/llm_configured): a global active LLM provider is
 	// installed. Task-level runnability is separate (ReadyFor → the resolver above).
@@ -373,6 +379,9 @@ func (s *Server) loadLLMConfig() (agent.Config, bool) {
 	cfg.MaxTokens, cfg.MaxTokensField = p.MaxTokens, p.MaxTokensField
 	cfg.SessionHeaderKey = p.SessionHeaderKey
 	cfg.UserAgent = p.UserAgent
+	if p.Format == "chatgpt" {
+		cfg.AccessProgram, _ = agent.NormalizeAccessProgram(p.AccessProgram)
+	}
 	s.applyProfileRetry(&cfg, p)
 	// Ollama runs keyless and ChatGPT uses the OAuth store; the other formats need
 	// a static key.
@@ -403,6 +412,7 @@ func (s *Server) saveLLMConfig(cfg agent.Config) error {
 	var sessionHeaderKey string
 	var userAgent string
 	var retry db.RetryOverride
+	var accessProgram string
 	if profs, _ := s.m.pg.ListProfiles(); profs != nil {
 		for _, p := range profs {
 			if p.Name == "default" {
@@ -410,6 +420,9 @@ func (s *Server) saveLLMConfig(cfg agent.Config) error {
 				maxTokens, maxTokensField = p.MaxTokens, p.MaxTokensField
 				sessionHeaderKey = p.SessionHeaderKey
 				userAgent = p.UserAgent
+				if format == "chatgpt" {
+					accessProgram = p.AccessProgram
+				}
 				retry = p.Retry
 				break
 			}
@@ -421,7 +434,7 @@ func (s *Server) saveLLMConfig(cfg agent.Config) error {
 		ContextWindowK: cfg.ContextWindowK, ThinkingType: cfg.ThinkingType, ReasoningEffort: cfg.ReasoningEffort, IsDefault: true,
 		Priority: priority, PoolExclude: poolExclude, Streaming: streaming,
 		MaxTokens: maxTokens, MaxTokensField: maxTokensField, SessionHeaderKey: sessionHeaderKey, UserAgent: userAgent,
-		Retry: retry,
+		AccessProgram: accessProgram, Retry: retry,
 	})
 	if err != nil {
 		return err
@@ -552,6 +565,9 @@ func (s *Server) loadProfileConfig(id int64) (agent.Config, bool) {
 	cfg.MaxTokens, cfg.MaxTokensField = p.MaxTokens, p.MaxTokensField
 	cfg.SessionHeaderKey = p.SessionHeaderKey
 	cfg.UserAgent = p.UserAgent
+	if p.Format == "chatgpt" {
+		cfg.AccessProgram, _ = agent.NormalizeAccessProgram(p.AccessProgram)
+	}
 	s.applyProfileRetry(&cfg, p)
 	if cfg.APIKey == "" && cfg.NeedsAPIKey() {
 		return cfg, false
@@ -1456,17 +1472,18 @@ func (s *Server) setLLM(w http.ResponseWriter, r *http.Request) {
 // testLLM makes a real minimal completion to verify the config works.
 func (s *Server) testLLM(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Provider         string `json:"provider"`
-		Model            string `json:"model"`
-		BaseURL          string `json:"base_url"`
-		Proxy            string `json:"proxy"`
-		APIKey           string `json:"api_key"`
-		ThinkingType     string `json:"thinking_type"`
-		ReasoningEffort  string `json:"reasoning_effort"`
-		ProfileID        *int64 `json:"profile_id"`         // passed when testing a stored profile: if api_key is empty, its stored key is used
-		Streaming        *bool  `json:"streaming"`          // omitted = streaming, the same defaults as when saving a profile
-		SessionHeaderKey string `json:"session_header_key"` // non-empty = the test also sends this custom session header, with a one-off random session id as the value
-		UserAgent        string `json:"user_agent"`         // non-empty = the test overrides the User-Agent header with this value (mirrors production)
+		Provider         string  `json:"provider"`
+		Model            string  `json:"model"`
+		BaseURL          string  `json:"base_url"`
+		Proxy            string  `json:"proxy"`
+		APIKey           string  `json:"api_key"`
+		ThinkingType     string  `json:"thinking_type"`
+		ReasoningEffort  string  `json:"reasoning_effort"`
+		ProfileID        *int64  `json:"profile_id"`         // passed when testing a stored profile: if api_key is empty, its stored key is used
+		Streaming        *bool   `json:"streaming"`          // omitted = streaming, the same defaults as when saving a profile
+		SessionHeaderKey string  `json:"session_header_key"` // non-empty = the test also sends this custom session header, with a one-off random session id as the value
+		UserAgent        string  `json:"user_agent"`         // non-empty = the test overrides the User-Agent header with this value (mirrors production)
+		AccessProgram    *string `json:"access_program"`     // ChatGPT OAuth Daybreak access program; nil = use stored profile value
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, 400, err.Error())
@@ -1506,6 +1523,10 @@ func (s *Server) testLLM(w http.ResponseWriter, r *http.Request) {
 		if strings.TrimSpace(req.ReasoningEffort) == "" {
 			req.ReasoningEffort = stored.ReasoningEffort
 		}
+		if req.AccessProgram == nil {
+			ap := stored.AccessProgram
+			req.AccessProgram = &ap
+		}
 	}
 	cfg := agent.ConfigFrom(req.Provider, req.Model, req.BaseURL, req.APIKey, req.Proxy)
 	// ChatGPT profiles authenticate with the rotating OAuth token, not a static key.
@@ -1514,6 +1535,18 @@ func (s *Server) testLLM(w http.ResponseWriter, r *http.Request) {
 	// reasoning_effort/thinking field fails the test too (no false "test ok, run 400").
 	cfg.ThinkingType = req.ThinkingType
 	cfg.ReasoningEffort = req.ReasoningEffort
+	if cfg.Format == agent.FormatChatGPT {
+		rawAccessProgram := ""
+		if req.AccessProgram != nil {
+			rawAccessProgram = *req.AccessProgram
+		}
+		accessProgram, ok := agent.NormalizeAccessProgram(rawAccessProgram)
+		if !ok {
+			writeErr(w, 400, "Select a valid Daybreak access program.")
+			return
+		}
+		cfg.AccessProgram = accessProgram
+	}
 	// Likewise, the streaming mode follows that profile's choice: endpoints supporting only one of the two channels must fail
 	// here already, instead of discovering mid-conversation that "the profile that passed the test cannot run at all".
 	if req.Streaming != nil {
@@ -3266,32 +3299,56 @@ func (s *Server) streamActivity(w http.ResponseWriter, r *http.Request) {
 	// so the client reconnects and retries from its last id (broadcast is lossy — the
 	// DB is the source of truth). The Broadcaster keeps buffering live events meanwhile;
 	// the id<=since skip below drops any that this replay already covered.
+	// The broadcaster is lossy when a browser is slow. The DB stays the source of
+	// truth: this loop catches up from `since` on a ticker and before delivering a
+	// newer live event after a gap; duplicate frames are safe because clients dedup
+	// by the SSE activity id / seq.
 	const replayBatch = 500
-	for {
-		items, cursor, err := t.Store.ActivityList(intentPtr, since, replayBatch)
-		if err != nil {
-			log.Printf("[activity/stream] task=%s replay since=%d: %v", t.ID, since, err)
-			return
+	lastDBCheck := time.Now()
+	sendUpTo := func(upTo int64) bool {
+		for {
+			items, cursor, err := t.Store.ActivityList(intentPtr, since, replayBatch)
+			if err != nil {
+				log.Printf("[activity/stream] task=%s replay since=%d: %v", t.ID, since, err)
+				return false
+			}
+			for _, a := range items {
+				if upTo > 0 && a.ID >= upTo {
+					return true
+				}
+				sendSSE(a)
+				if a.ID > since {
+					since = a.ID
+				}
+			}
+			if cursor > since {
+				since = cursor
+			}
+			if len(items) < replayBatch {
+				return true
+			}
 		}
-		for _, a := range items {
-			sendSSE(a)
-		}
-		if cursor > since {
-			since = cursor
-		}
-		if len(items) < replayBatch {
-			break
-		}
+	}
+	if !sendUpTo(0) {
+		return
 	}
 	flusher.Flush()
 
 	ctx := r.Context()
 	ping := time.NewTicker(20 * time.Second)
 	defer ping.Stop()
+	catchUp := time.NewTicker(2 * time.Second)
+	defer catchUp.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
+		case <-catchUp.C:
+			if !sendUpTo(0) {
+				return
+			}
+			lastDBCheck = time.Now()
+			flusher.Flush()
 		case a, ok := <-ch:
 			if !ok {
 				return
@@ -3302,8 +3359,18 @@ func (s *Server) streamActivity(w http.ResponseWriter, r *http.Request) {
 			if intentPtr != nil && (a.NodeID == nil || *a.NodeID != *intentPtr) {
 				continue // scoped session: only this intent's steps
 			}
-			since = a.ID
-			sendSSE(a)
+			// If the subscriber was slow and the channel dropped events, replay the
+			// missing DB rows before delivering this newer live event.
+			if time.Since(lastDBCheck) > 500*time.Millisecond {
+				if !sendUpTo(a.ID) {
+					return
+				}
+			}
+			if a.ID > since {
+				sendSSE(a)
+				since = a.ID
+			}
+			lastDBCheck = time.Now()
 		case <-ping.C:
 			fmt.Fprint(w, ": ping\n\n")
 			flusher.Flush()
@@ -3999,6 +4066,15 @@ func (s *Server) chat(w http.ResponseWriter, r *http.Request) {
 			defer func() {
 				s.finishTaskChat(t.ID, cancel)
 			}()
+			interruptedReview := s.engine.InterruptReview(t.ID)
+			decision := s.engine.decisionLock(t.ID)
+			decision.Lock()
+			defer func() {
+				decision.Unlock()
+				if interruptedReview {
+					t.Notify()
+				} // review the latest state after the human turn
+			}()
 			// emit every step (thinking/tool_use/tool_result/text/result) so the main
 			// agent session shows its work live, like worker/planner. The final answer
 			// is the captured "result" step — no separate reply emit (would duplicate).
@@ -4008,7 +4084,7 @@ func (s *Server) chat(w http.ResponseWriter, r *http.Request) {
 			}
 			maTaskID, _ := strconv.ParseInt(t.ID, 10, 64)
 			resume := func() { s.reviveTask(t) } // set_goals added a goal → pulls the task back to running
-			// Splice the list of [absolute paths] of uploaded attachments into the message sent to the agent; it uses them to open files via Read/Bash.
+			// Include attachment references; the main agent delegates inspection to workers.
 			// taskDir = the agent's working directory (CWD), consistent with chatUpload's target dir and ensureRunDir.
 			taskDir := db.TaskWorkspaceDir(s.m.dir, t.ID, t.CTFName)
 			agentMsg := composeAgentMessage(agentMessage, req.Attachments, taskDir)

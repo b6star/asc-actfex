@@ -281,6 +281,13 @@ func (e *Engine) runFinalPlannerRound(ctx context.Context, t *Task, budget bool)
 		}
 		planner, _ = e.snapshotFor(t)
 	}
+	decision := e.decisionLock(t.ID)
+	decision.Lock()
+	defer decision.Unlock()
+	var main *agent.MainAgent
+	if e.mainResolver != nil {
+		main = e.mainResolver(t)
+	}
 	// Independent ctx (not wired to execCancel, so a pause/hard cancel cannot interrupt this
 	// final round), with Final injecting the task-timeout words.
 	fctx := e.clockCtx(ctx, t, !budget)
@@ -294,13 +301,24 @@ func (e *Engine) runFinalPlannerRound(ctx context.Context, t *Task, budget bool)
 	}
 	defer e.decInflight(t.ID)
 	emit := func(r db.Activity) { e.emitActivity(t, r) }
-	e.emitActivity(t, db.Activity{Worker: "planner", Kind: "round",
+	role := "planner"
+	if main != nil {
+		role = "mainagent"
+	}
+	e.emitActivity(t, db.Activity{Worker: role, Kind: "round",
 		Summary: fmt.Sprintf("%s · final judgment (round %d)", label, e.nextPlannerRound(t.ID))})
 	tTaskID, _ := strconv.ParseInt(t.ID, 10, 64)
 	// The final round judges, it does not explore: a gated call never waits here.
 	fctx = e.plannerGateContext(fctx, t, 0)
 	e.BeginLLMCall(t.ID)
-	met, reason, err := planner.Plan(fctx, tTaskID, e.m.assets, t.Store, t.Goal, t.drainTriggers(), t.TargetGuard.Hooks(), emit)
+	triggers := t.drainTriggers()
+	var reason string
+	var err error
+	if main != nil {
+		met, reason, err = main.Review(fctx, tTaskID, e.m.assets, t.Store, t.Goal, triggers, t.TargetGuard.Hooks(), emit)
+	} else {
+		met, reason, err = planner.Plan(fctx, tTaskID, e.m.assets, t.Store, t.Goal, triggers, t.TargetGuard.Hooks(), emit)
+	}
 	e.EndLLMCall(t.ID)
 	if err != nil {
 		log.Printf("[deadline] task %s final planning error: %v", t.ID, err)

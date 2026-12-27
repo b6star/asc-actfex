@@ -170,6 +170,39 @@ RUN npm install -g "@playwright/mcp@${PLAYWRIGHT_MCP_VERSION}" "@playwright/cli@
     && playwright-cli --help \
     && playwright install --with-deps chromium \
     && rm -rf /var/lib/apt/lists/*
+
+# CTF runtime. Keep this after the large recon and browser layers so changes
+# here do not invalidate them. Packet analysis only needs offline capture files.
+RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+      file binutils xxd bzip2 zstd zip p7zip-full sqlite3 binwalk \
+      libimage-exiftool-perl pngcheck imagemagick zbar-tools \
+      tesseract-ocr tesseract-ocr-eng tesseract-ocr-kor \
+      sleuthkit poppler-utils tshark gdb strace \
+    && rm -rf /var/lib/apt/lists/*
+RUN python3 -m pip install --no-cache-dir --only-binary=:all: \
+      Pillow==13.0.0 requests==2.34.2 beautifulsoup4==4.15.0 \
+      pyelftools==0.33 pefile==2024.8.26 pycryptodome==4.8.0 \
+    && python3 -m pip check
+
+# The planner can look up one category on demand. Fail the build if the
+# inventory advertises a command, import or OCR language missing in this image.
+COPY scripts/ctf-tools.json /usr/local/share/actfex/ctf-tools.json
+RUN python3 -I - <<'PY'
+import importlib, json, shutil, subprocess
+from pathlib import Path
+
+catalog = json.loads(Path("/usr/local/share/actfex/ctf-tools.json").read_text())
+for group in catalog.values():
+    for name in group["commands"]:
+        if not shutil.which(name):
+            raise SystemExit(f"Missing CTF command: {name}")
+    for module in group.get("python_imports", {}).values():
+        importlib.import_module(module)
+langs = subprocess.check_output(["tesseract", "--list-langs"], text=True).splitlines()
+if not set(catalog["image"]["ocr_languages"]).issubset(langs):
+    raise SystemExit(f"Missing Tesseract language data: {langs}")
+PY
+
 WORKDIR /app
 # Binary compiled from source in the build stage above.
 COPY --from=build /out/artex /app/artex

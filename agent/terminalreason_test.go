@@ -74,7 +74,7 @@ func TestTerminalTextAbortedNamesCauseAndHangingTool(t *testing.T) {
 		Usage:  llm.Usage{InputTokens: 1200, OutputTokens: 340},
 	}
 	summary, detail := terminalText(ctx, term, trace)
-	if !strings.Contains(summary, "planner terminated") || strings.Contains(summary, "\n") {
+	if !strings.Contains(summary, "main agent stopped") || strings.Contains(summary, "\n") {
 		t.Fatalf("unexpected summary: %q", summary)
 	}
 	for _, want := range []string{"killed_by_planner", "aborted_tools", "7 turns", "Bash", "no result returned", "1200"} {
@@ -142,7 +142,7 @@ func TestAbortCausesAreWellFormed(t *testing.T) {
 		AbortPausedByUser, AbortPausedByOrchestrator, AbortTaskDeleted, AbortPausedOnReload,
 		AbortGoalMet, AbortSettleDrainTimeout, AbortKilledByPlanner, AbortWorkPausedByUser,
 		AbortWorkCancelledByUser, AbortWorkClaimLost, AbortWorkFinished, AbortPausedRaceGuard,
-		AbortChatStoppedByUser, AbortChatPausedWithTask, AbortChatTurnFinished,
+		AbortChatStoppedByUser, AbortChatPausedWithTask, AbortChatTurnFinished, AbortReviewPreempted,
 		AbortShutdown, AbortRunHardTimeout,
 	}
 	seen := map[string]bool{}

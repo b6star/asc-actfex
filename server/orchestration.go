@@ -554,6 +554,8 @@ func (s *Server) seedOrchestrationTools() {
 	s.seedAutoDefaultBindings()
 	s.seedPlannerDefaultBindings()
 	s.seedPlannerListAssetsBinding()
+	s.seedUnifiedMainBindings()
+	s.seedIntentDirectionSchema()
 	s.seedCompanyScopeRebind()
 	s.seedWorkerReadToolsUnbind()  // list_facts/list_companies/list_worker_traces unbound from worker's defaults (one-time)
 	s.seedWorkerReadbackRebind()   // repairs an old migration's wrong removal: re-binds search_all_worker_traces/get_worker_trace/node_detail back onto worker (one-time)
@@ -561,8 +563,9 @@ func (s *Server) seedOrchestrationTools() {
 	s.healListTaskCredentialsSchema()
 	s.seedAutoReportFindingBinding()
 	s.unbindGoalMetDefault()
-	s.reseedGoalsPrompt()             // goals prompt gains the "extract operation constraints" step → old DBs append a new default version (one-time)
-	s.reseedMainAgentPrompt()         // mainagent prompt gains "after goals are met, ask via add_intent whether to register a goal" (one-time)
+	s.reseedGoalsPrompt()     // goals prompt gains the "extract operation constraints" step → old DBs append a new default version (one-time)
+	s.reseedMainAgentPrompt() // mainagent prompt gains "after goals are met, ask via add_intent whether to register a goal" (one-time)
+	s.reseedUnifiedMainPrompt()
 	s.reseedPlannerPrompt()           // planner prompt: rewrites the "zero intents" justification rules + adds quantitative acceptance checks (one-time)
 	s.reseedWorkerPrompt()            // worker prompt: adds the evidence bar for negative conclusions (one-time)
 	s.seedReporterAgent()             // seeds the "report writer" agent + tool bindings + finding trigger (one-time)
@@ -576,6 +579,40 @@ func (s *Server) seedOrchestrationTools() {
 	// Note: pentest's default tool bindings need no migration — BuiltinToolSeeds already seeds
 	// list_assets/insert_assets/report_finding/list_findings/list_companies together with
 	// pentest at fresh initialization (no old DBs exist in this project, so no migration).
+}
+
+// Older tool catalogs predate the main agent's automatic decision role. Add
+// only the newly required decision tools once; later operator unbindings stay put.
+func (s *Server) seedUnifiedMainBindings() {
+	const flag = "unified_main_bindings_v2"
+	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
+		return
+	}
+	if err := s.m.pg.AddAgentToToolBinding("mainagent", []string{"list_goals", "prove_goal", "kill_work", "list_companies", "lookup_ctf_tools", "set_worker_limit"}); err != nil {
+		log.Printf("[mainagent] decision tool binding failed: %v", err)
+		return
+	}
+	_ = s.m.pg.SetSetting(flag, "true")
+}
+
+func (s *Server) seedIntentDirectionSchema() {
+	for _, seed := range agent.BuiltinToolSeeds() {
+		if seed.Key != "add_intent" {
+			continue
+		}
+		properties, _ := seed.Schema["properties"].(map[string]any)
+		for _, key := range []string{"goal_id", "direction_key"} {
+			raw, err := json.Marshal(properties[key])
+			if err != nil {
+				continue
+			}
+			if _, err = s.m.pg.Exec(`UPDATE tools SET schema=jsonb_set(schema,ARRAY['properties',$1],$2::jsonb,true),updated_at=now()
+WHERE key='add_intent' AND system AND NOT(COALESCE(schema->'properties','{}'::jsonb) ? $1)`, key, string(raw)); err != nil {
+				log.Printf("[mainagent] add_intent schema %s: %v", key, err)
+			}
+		}
+		return
+	}
 }
 
 // seedFactSourceSchema adds the source property (closed enum) to the record_fact
@@ -754,6 +791,31 @@ func (s *Server) reseedMainAgentPrompt() {
 		return
 	}
 	log.Printf("[prompts] mainagent prompt: appended a new default version (adds the ask-about-registering-a-goal-after-met step, one-time)")
+}
+
+// Replace only the retired built-in chat-only prompt. Operator-authored prompt
+// versions are left intact; the runtime role tail still defines the new boundary.
+func (s *Server) reseedUnifiedMainPrompt() {
+	const flag = "mainagent_unified_prompt_v1"
+	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
+		return
+	}
+	a, err := s.m.pg.GetAgentByKey("mainagent")
+	if err != nil || a == nil {
+		return
+	}
+	current, err := s.m.pg.CurrentPrompt(a.ID)
+	if err != nil {
+		return
+	}
+	oldDefault := `You are the "main agent" of an authorized penetration-testing system, the interface to the human operator. You do not explore in person, nor do you autonomously generate intents in a loop`
+	if strings.HasPrefix(current, oldDefault) {
+		if _, err := s.m.pg.ResetPromptToDefault(a.ID, agent.BuiltinPromptSeeds()["mainagent"]); err != nil {
+			log.Printf("[mainagent] unified prompt migration failed: %v", err)
+			return
+		}
+	}
+	_ = s.m.pg.SetSetting(flag, "true")
 }
 
 // reseedPlannerPrompt refreshes the planner prompt to [the current code default] — the default body was slimmed down and "restraint" demoted to

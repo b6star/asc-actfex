@@ -30,8 +30,8 @@ func rawString(raw json.RawMessage) string {
 
 // ---- Task (frontend "Task") ---- created_at as RFC3339, plus a derived status.
 type TaskDTO struct {
-	CTFName string `json:"ctf_name,omitempty"`
-	FlagFormat string `json:"flag_format,omitempty"`
+	CTFName            string             `json:"ctf_name,omitempty"`
+	FlagFormat         string             `json:"flag_format,omitempty"`
 	ID                 string             `json:"id"`
 	ExplorationID      int64              `json:"exploration_id"`
 	Name               string             `json:"name"` // optional task name; empty = unnamed
@@ -119,8 +119,8 @@ func taskDTO(t *Task, status string) TaskDTO {
 		ExplorationID:      t.ExpID,
 		Name:               lifecycle.Name,
 		CategoryID:         lifecycle.CategoryID,
-		CTFName: t.CTFName,
-		FlagFormat: t.FlagFormat,
+		CTFName:            t.CTFName,
+		FlagFormat:         t.FlagFormat,
 		CategoryName:       lifecycle.CategoryName,
 		Pinned:             lifecycle.PinnedAt > 0,
 		PinnedAt:           completedRFC(lifecycle.PinnedAt),
@@ -633,6 +633,9 @@ type LLMProfileDTO struct {
 	// Custom User-Agent: when non-empty, every outbound LLM request overrides its
 	// User-Agent header with this value. '' = do not override (keep the default UA).
 	UserAgent string `json:"user_agent"`
+	// OpenAI access program for ChatGPT OAuth profiles: '' = omit,
+	// 'daybreak_blue' / 'daybreak_red' = Daybreak, 'standard' = standard safeguards.
+	AccessProgram string `json:"access_program"`
 	// This profile's retry overrides (connect / empty response / same-provider safe
 	// window). Per item attempts: 0=inherit the global policy | -1=disable that retry
 	// layer | >0=count; interval_ms: 0=default exponential backoff | >0=use that fixed millisecond interval. All zero = fully follow the global policy, i.e. the historical behavior.
@@ -661,6 +664,7 @@ func llmProfileDTO(p *db.LLMProfile) LLMProfileDTO {
 		MaxTokensField:   p.MaxTokensField,
 		SessionHeaderKey: p.SessionHeaderKey,
 		UserAgent:        p.UserAgent,
+		AccessProgram:    p.AccessProgram,
 		Retry:            p.Retry,
 	}
 }

@@ -17,23 +17,34 @@ var ErrCTFReviewInput = errors.New("invalid challenge record")
 var ctfSHA256 = regexp.MustCompile("^[a-f0-9]{64}$")
 
 type CTFReviewMetadata struct {
-	Path          string `json:"path,omitempty"`
-	SHA256        string `json:"sha256,omitempty"`
-	Bytes         *int64 `json:"bytes,omitempty"`
-	Source        string `json:"source,omitempty"`
-	Origin        string `json:"origin,omitempty"`
-	Method        string `json:"method,omitempty"`
-	Conditions    string `json:"conditions,omitempty"`
-	Result        string `json:"result,omitempty"`
-	Reason        string `json:"reason,omitempty"`
-	ActivityID    *int64 `json:"activity_id,omitempty"`
-	IntentID      *int64 `json:"intent_id,omitempty"`
-	State         string `json:"state,omitempty"`
-	Value         string `json:"value,omitempty"`
-	Location      string `json:"location,omitempty"`
-	Transforms    string `json:"transforms,omitempty"`
-	FormatMatch   *bool  `json:"format_match,omitempty"`
-	LinkDirection string `json:"link_direction,omitempty"`
+	Path          string              `json:"path,omitempty"`
+	SHA256        string              `json:"sha256,omitempty"`
+	Bytes         *int64              `json:"bytes,omitempty"`
+	Source        string              `json:"source,omitempty"`
+	Members       []CTFArtifactMember `json:"members,omitempty"`
+	Origin        string              `json:"origin,omitempty"`
+	Method        string              `json:"method,omitempty"`
+	Conditions    string              `json:"conditions,omitempty"`
+	Result        string              `json:"result,omitempty"`
+	Reason        string              `json:"reason,omitempty"`
+	ActivityID    *int64              `json:"activity_id,omitempty"`
+	IntentID      *int64              `json:"intent_id,omitempty"`
+	State         string              `json:"state,omitempty"`
+	Value         string              `json:"value,omitempty"`
+	Location      string              `json:"location,omitempty"`
+	Transforms    string              `json:"transforms,omitempty"`
+	FormatMatch   *bool               `json:"format_match,omitempty"`
+	LinkDirection string              `json:"link_direction,omitempty"`
+}
+
+// CTFArtifactMember is a supplied file inside one task-local root artifact.
+// Its path is relative to the task workspace, not a separate graph node.
+type CTFArtifactMember struct {
+	Name   string `json:"name"`
+	Path   string `json:"path"`
+	SHA256 string `json:"sha256"`
+	Bytes  int64  `json:"bytes"`
+	Source string `json:"source"`
 }
 
 type CTFReviewRecord struct {
@@ -190,6 +201,12 @@ func (d *DB) AddCTFReview(ctx context.Context, taskID int64, record CTFReviewRec
 		if (parent != "" && parent != "artifact") || m.Path == "" ||
 			!ctfSHA256.MatchString(m.SHA256) || m.Bytes == nil || *m.Bytes < 0 || strings.TrimSpace(m.Source) == "" {
 			return record, reviewError("artifact needs a path, SHA-256, size, source and an optional parent artifact")
+		}
+		for _, member := range m.Members {
+			if strings.TrimSpace(member.Name) == "" || strings.TrimSpace(member.Path) == "" ||
+				!ctfSHA256.MatchString(member.SHA256) || member.Bytes < 0 || strings.TrimSpace(member.Source) == "" {
+				return record, reviewError("artifact member needs a name, path, SHA-256, size and source")
+			}
 		}
 		m.Origin = "supplied"
 		if parent != "" {

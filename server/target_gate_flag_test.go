@@ -162,7 +162,7 @@ func TestCreateTaskAcceptsTargetGate(t *testing.T) {
 		{`,"target_gate":false`, false},
 		{``, false},
 	} {
-		code, body := g.do(t, "POST", "/api/tasks", `{"description":"gate create","goal":"`+gateTestGoal+`"`+tc.field+`}`)
+		code, body := g.do(t, "POST", "/api/tasks", `{"ctf_name":"test","description":"gate create","goal":"`+gateTestGoal+`"`+tc.field+`}`)
 		id, _ := body["id"].(string)
 		if code != 201 || id == "" {
 			t.Fatalf("create %q: %d %v", tc.field, code, body)

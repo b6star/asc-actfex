@@ -702,9 +702,10 @@ func (t *ToolSet) WorkerTools() []actool.CoreTool {
 func (t *ToolSet) MainAgentTools() []actool.CoreTool {
 	return []actool.CoreTool{
 		t.graphOverview(), t.listFindings(), t.listFacts(), t.nodeDetail(),
-		t.challengeRecords(), t.recordChallenge(),
+		t.challengeRecords(), lookupCTFTools("/usr/local/share/actfex/ctf-tools.json"),
 		t.expandDigest(), // cold-digest §6.1
-		t.getWorkerOutput(), t.getWorkerTrace(), t.searchAllWorkerTraces(), t.addHint(), t.addIntent(),
+		t.getWorkerOutput(), t.getWorkerTrace(), t.searchAllWorkerTraces(), t.listGoals(),
+		t.addHint(), t.addIntent(), t.proveGoal(), t.goalMet(), t.killWorkTool(), t.setWorkerLimitTool(),
 		// steer_work: the human can inject a course-correction instruction into a running
 		// intent (work) in real time (no interruption, no lost progress).
 		t.steerWorkTool(),
@@ -715,8 +716,7 @@ func (t *ToolSet) MainAgentTools() []actool.CoreTool {
 		// runtime, bounding the planner/workers' exploration.
 		t.setConstraints(),
 		// asset management (handlers guard nil store internally)
-		t.insertAssets(), t.addCompanyScope(), t.listAssets(),
-		t.addFinding(), t.recordFact(),
+		t.insertAssets(), t.addCompanyScope(), t.listAssets(), t.listCompanies(),
 		t.addTaskScope(),
 		// list_untested_assets: query untested assets in this task's scope on demand
 		// (by type + paginated), and decide on supplementary testing yourself.

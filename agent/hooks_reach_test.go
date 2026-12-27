@@ -136,14 +136,59 @@ func TestPlannerToolCallReachesHooks(t *testing.T) {
 	f.assertToolDidNotRun(t)
 }
 
-func TestMainAgentToolCallReachesHooks(t *testing.T) {
+func TestMainAgentCannotExecuteBash(t *testing.T) {
 	f := newHookReachFixture(t)
 	hooks := &recordingHooks{}
 	main := NewMainAgent(toolCallThenStop("Bash", f.bash), "test-model", f.workDir, nil, 0, 3)
 	if _, err := main.Chat(f.ctx, f.expID, 0, nil, f.ts, "probe goal", "status?", hooks, nil, nil, nil, nil, nil); err != nil {
 		t.Fatal(err)
 	}
-	hooks.assertOneScopedCall(t, "Bash", f.taskID)
+	if len(hooks.calls) != 0 {
+		t.Fatalf("main agent reached an execution hook: %+v", hooks.calls)
+	}
+	f.assertToolDidNotRun(t)
+}
+
+func TestMainAgentHumanTurnCompletesProvenGoal(t *testing.T) {
+	f := newHookReachFixture(t)
+	goalID, err := f.ts.AddGoal(map[string]any{"text": "find the flag"}, "human")
+	if err != nil {
+		t.Fatal(err)
+	}
+	factID, err := f.ts.AddNode(db.KindFact, map[string]any{"summary": "flag observed", "confidence": "observed", "source": "operator_input"}, 0, "confirmed", "worker", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	input, _ := json.Marshal(map[string]any{"goal_id": goalID, "evidence_id": factID, "reason": "observed flag"})
+	main := NewMainAgent(toolCallThenStop("prove_goal", string(input)), "test-model", f.workDir, nil, 0, 3)
+	called := 0
+	main.SetGoalMet(func(taskID int64, reason string) error {
+		if taskID != f.expID || reason == "" {
+			t.Fatalf("goal callback: task=%d reason=%q", taskID, reason)
+		}
+		called++
+		return nil
+	})
+	if _, err := main.Chat(f.ctx, f.expID, 0, nil, f.ts, "find the flag", "check goal", nil, nil, nil, nil, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	goal, err := f.ts.GetNode(goalID)
+	if err != nil || goal == nil || goal.State != "met" || called != 1 {
+		t.Fatalf("goal=%+v callback=%d err=%v", goal, called, err)
+	}
+}
+
+func TestUnifiedMainReviewCannotExecuteBash(t *testing.T) {
+	f := newHookReachFixture(t)
+	hooks := &recordingHooks{}
+	review := NewPlanner(toolCallThenStop("Bash", f.bash), "test-model", f.workDir, nil, 0, 3)
+	review.SetUnifiedMain()
+	if _, _, err := review.Plan(f.ctx, f.expID, nil, f.ts, "probe goal", nil, hooks, nil); err != nil {
+		t.Fatal(err)
+	}
+	if len(hooks.calls) != 0 {
+		t.Fatalf("main review reached an execution hook: %+v", hooks.calls)
+	}
 	f.assertToolDidNotRun(t)
 }
 

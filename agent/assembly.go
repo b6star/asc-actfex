@@ -69,6 +69,24 @@ func AugmentTools(ctx context.Context, agentKey string, base []actool.CoreTool) 
 	return out, def, cleanup
 }
 
+// CoordinationTools enforces the main-agent boundary after dynamic tool
+// augmentation. User-configured execution MCPs and skills cannot silently give
+// the main decision lane a shell, file writer, or target-probing tool.
+func CoordinationTools(ctx context.Context, base []actool.CoreTool) ([]actool.CoreTool, DeferredInfo, func()) {
+	allowed := make(map[string]bool, len(base))
+	for _, tool := range base {
+		allowed[tool.Name()] = true
+	}
+	all, _, cleanup := AugmentTools(ctx, "mainagent", base)
+	tools := make([]actool.CoreTool, 0, len(base))
+	for _, tool := range all {
+		if allowed[tool.Name()] {
+			tools = append(tools, tool)
+		}
+	}
+	return tools, DeferredInfo{}, cleanup
+}
+
 // guardPanic turns a panicking tool handler into an ordinary tool error. The
 // harness runs each tool on its own goroutine, so a panic inside a handler can't
 // be recovered by the caller that started the run — it takes the whole process

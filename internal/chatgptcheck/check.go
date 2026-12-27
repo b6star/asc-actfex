@@ -40,10 +40,11 @@ var client = &http.Client{
 }
 
 const DynamicClientID = "dynamic_agent_client"
+const registrationName = "ACTFEX"
 
 type Registration struct {
-	ClientID string
-	Subject string
+	ClientID       string
+	Subject        string
 	RequestConsent bool
 }
 
@@ -53,18 +54,18 @@ func Begin(hostID, redirect string, registration Registration) (authURL, state, 
 	params := url.Values{
 		"client_id":             {registration.ClientID},
 		"ext_agent_host_id":     {hostID},
-		"response_type":        {"code"},
-		"redirect_uri":         {redirect},
-		"scope":                {"openid profile email offline_access resource.invoke " + planScope},
-		"resource":             {resource},
-		"state":                {state},
-		"nonce":                {nonce},
+		"response_type":         {"code"},
+		"redirect_uri":          {redirect},
+		"scope":                 {"openid profile email offline_access resource.invoke " + planScope},
+		"resource":              {resource},
+		"state":                 {state},
+		"nonce":                 {nonce},
 		"code_challenge_method": {"S256"},
 		"code_challenge":        {base64.RawURLEncoding.EncodeToString(challenge[:])},
 	}
 	if registration.ClientID == "" {
 		params.Set("client_id", DynamicClientID)
-		params.Set("agent_name_hint", "ACTFEX")
+		params.Set("agent_name_hint", registrationName)
 	}
 	if registration.RequestConsent {
 		params.Set("prompt", "consent")
@@ -109,29 +110,29 @@ func randomValue() string {
 }
 
 type Model struct {
-	Slug string `json:"slug"`
+	Slug        string `json:"slug"`
 	DisplayName string `json:"display_name"`
-	Visibility string `json:"visibility"`
+	Visibility  string `json:"visibility"`
 }
 
 type Connection struct {
-	AccessToken string
-	RefreshToken string
-	ClientID string
-	Subject string
-	Expires time.Time
+	AccessToken    string
+	RefreshToken   string
+	ClientID       string
+	Subject        string
+	Expires        time.Time
 	RefreshExpires time.Time
-	Models []Model
+	Models         []Model
 }
 
 const refreshTokenLifetime = 30 * 24 * time.Hour
 
 type tokenResponse struct {
-	Access string `json:"access_token"`
-	Refresh string `json:"refresh_token"`
-	Identity string `json:"id_token"`
-	Scope string `json:"scope"`
-	ExpiresIn int `json:"expires_in"`
+	Access    string `json:"access_token"`
+	Refresh   string `json:"refresh_token"`
+	Identity  string `json:"id_token"`
+	Scope     string `json:"scope"`
+	ExpiresIn int    `json:"expires_in"`
 }
 
 var ErrSignInRequired = errors.New("ChatGPT authorization expired or was revoked. Sign in again.")
@@ -165,9 +166,9 @@ func Connect(code, clientID, redirect, verifier, nonce, expectedSubject string) 
 	var catalog struct {
 		Models []Model
 	}
-	if err := readJSON(http.MethodGet, resource+"/models", tokens.Access, "", nil, &catalog); err != nil {
-		return nil, fmt.Errorf("could not list ChatGPT models: %w", err)
-	}
+	// An unavailable catalog must not discard a validated connection. The UI
+	// also supports entering a model ID manually.
+	_ = readJSON(http.MethodGet, resource+"/models", tokens.Access, "", nil, &catalog)
 	connection := &Connection{
 		AccessToken: tokens.Access, RefreshToken: tokens.Refresh, ClientID: clientID, Subject: subject,
 		Expires: expires, RefreshExpires: issued.Add(refreshTokenLifetime),
@@ -233,11 +234,11 @@ func ValidModelID(model string) bool {
 	return modelIDPattern.MatchString(model)
 }
 
-func (c *Connection) CheckModel(slug string) error {
+func (c *Connection) CheckModel(slug, accessProgram string) error {
 	if !time.Now().Before(c.Expires) {
 		return errors.New("ChatGPT connection expired. Sign in again.")
 	}
-	return probe(c.AccessToken, slug)
+	return probe(c.AccessToken, slug, accessProgram)
 }
 
 func verifyIdentity(identity, clientID, nonce string) (string, error) {
@@ -279,11 +280,15 @@ func verifyIdentity(identity, clientID, nonce string) (string, error) {
 	return claims.Subject, nil
 }
 
-func probe(token, model string) error {
-	payload, err := json.Marshal(map[string]any{
+func probe(token, model, accessProgram string) error {
+	body := map[string]any{
 		"model": model, "store": false, "stream": true,
 		"input": []map[string]string{{"role": "user", "content": "Say exactly: Hello, world!"}},
-	})
+	}
+	if accessProgram != "" {
+		body["access_programs"] = map[string]string{"cyber": accessProgram}
+	}
+	payload, err := json.Marshal(body)
 	if err != nil {
 		return err
 	}

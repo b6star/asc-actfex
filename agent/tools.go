@@ -158,7 +158,8 @@ type ToolSet struct {
 	writes    WriteCounts
 	// killWork, if set, terminates a running work by intent id (engine callback,
 	// wired by the planner). nil = the kill_work tool reports unavailable.
-	killWork func(intentID int64) error
+	killWork       func(intentID int64) error
+	setWorkerLimit func(taskID int64, limit int) error
 	// steerWork, if set, queues a mid-run course-correction for the work running an
 	// intent id (engine callback, wired by the planner): the worker injects it before
 	// its next tool call and re-plans, without being killed. nil = tool unavailable.
@@ -1161,10 +1162,12 @@ func (t *ToolSet) nodeDetail() actool.CoreTool {
 
 // intentItem is one exploration direction of an add_intent batch/single call.
 type intentItem struct {
-	Summary   string            `json:"summary"`
-	AssetIDs  []json.RawMessage `json:"asset_ids"`
-	ParentIDs []json.RawMessage `json:"parent_ids"`
-	Priority  int               `json:"priority"`
+	Summary      string            `json:"summary"`
+	GoalID       int64             `json:"goal_id"`
+	DirectionKey string            `json:"direction_key"`
+	AssetIDs     []json.RawMessage `json:"asset_ids"`
+	ParentIDs    []json.RawMessage `json:"parent_ids"`
+	Priority     int               `json:"priority"`
 }
 
 // addOneIntent creates one intent node, links its upstream lineage, and returns the id.
@@ -1176,6 +1179,12 @@ type intentItem struct {
 func (t *ToolSet) addOneIntent(it intentItem) (int64, error) {
 	if strings.TrimSpace(it.Summary) == "" {
 		return 0, fmt.Errorf("summary must not be empty")
+	}
+	if it.GoalID > 0 {
+		goal, err := t.ts.GetNode(it.GoalID)
+		if err != nil || goal == nil || goal.Kind != db.KindGoal {
+			return 0, fmt.Errorf("goal_id %d is not a goal in this task", it.GoalID)
+		}
 	}
 	// Validate anchors first (before creating the node, so a bad anchor leaves no orphan intent).
 	parents := pidList(it.ParentIDs)
@@ -1210,10 +1219,20 @@ func (t *ToolSet) addOneIntent(it intentItem) (int64, error) {
 		}
 	}
 	payload := map[string]any{"summary": it.Summary}
+	if it.GoalID > 0 {
+		payload["goal_id"] = it.GoalID
+	}
+	if key := strings.TrimSpace(it.DirectionKey); key != "" {
+		payload["direction_key"] = key
+	}
 	if len(anchors) > 0 {
 		payload["asset_ids"] = anchors
 	}
-	id, err := t.ts.AddIntent(payload, priority, anchors, "planner")
+	origin := t.worker
+	if origin == "human" {
+		origin = "mainagent"
+	}
+	id, err := t.ts.AddIntentChecked(payload, priority, anchors, origin)
 	if err != nil {
 		return 0, err
 	}
@@ -1237,11 +1256,13 @@ func (t *ToolSet) addIntent() actool.CoreTool {
 	return t.writeExpTool("add_intent", "Generate [exploration directions] into the frontier and link them into the exploration graph. An intent is an open exploration direction, not a fixed type — describe freely in one summary sentence what to explore/verify/exploit.\n"+
 		"★Batch preferred: put multiple new directions filtered in one round into the intents array in a single submission (saves round trips vs. one call per item). Returns an ids array, same length and order as intents (failed items get id=0, details in errors). For a single intent, omit intents and pass the top-level summary.",
 		obj(map[string]any{
-			"intents":    map[string]any{"type": "array", "description": "[Prefer this] array of exploration directions to add, processed in order. Each element has the same fields as the top-level ones below (summary/asset_ids/parent_ids/priority). The returned ids match this array in length and order.", "items": map[string]any{"type": "object"}},
-			"summary":    str("[single] one sentence describing this exploration direction: what to do + why. Just write the direction clearly; asset ids are not required."),
-			"asset_ids":  map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "the [target asset ids] this direction tests/attacks (**pass whenever possible**, 0/1/many; these are asset ids from list_assets, not exploration node ids): which assets (sites/endpoints/parameters/hosts etc.) this direction targets. Whenever the direction revolves around concrete assets, be sure to pass them — it is the structured marker of 'which targets this exploration hits', used for coverage dedup and linking the intent into the asset lineage. Leave empty only for pure global recon with truly no concrete target assets."},
-			"parent_ids": map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "upstream anchor ids (optional, 0/1/many): which [confirmed fact/finding] nodes this direction is synthesized from. **Only existing fact/finding node ids may be passed — not intents/goals/hints** — an intent must anchor on confirmed knowledge, finding-driven rather than planned out of thin air. Pass several when multiple facts jointly produce one new intent; leave empty for a top-level brand-new recon direction (it is automatically attached to the task's origin fact)."},
-			"priority":   intp("priority 0-10, default 5"),
+			"intents":       map[string]any{"type": "array", "description": "[Prefer this] array of exploration directions to add, processed in order. Each element has the same fields as the top-level ones below (summary/asset_ids/parent_ids/priority). The returned ids match this array in length and order.", "items": map[string]any{"type": "object"}},
+			"summary":       str("[single] one sentence describing this exploration direction: what to do + why. Just write the direction clearly; asset ids are not required."),
+			"goal_id":       idp("goal node id this direction advances, when known"),
+			"direction_key": str("short stable direction label; use the same label for equivalent work so an already open/running intent is reused instead of duplicated"),
+			"asset_ids":     map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "the [target asset ids] this direction tests/attacks (**pass whenever possible**, 0/1/many; these are asset ids from list_assets, not exploration node ids): which assets (sites/endpoints/parameters/hosts etc.) this direction targets. Whenever the direction revolves around concrete assets, be sure to pass them — it is the structured marker of 'which targets this exploration hits', used for coverage dedup and linking the intent into the asset lineage. Leave empty only for pure global recon with truly no concrete target assets."},
+			"parent_ids":    map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "upstream anchor ids (optional, 0/1/many): which [confirmed fact/finding] nodes this direction is synthesized from. **Only existing fact/finding node ids may be passed — not intents/goals/hints** — an intent must anchor on confirmed knowledge, finding-driven rather than planned out of thin air. Pass several when multiple facts jointly produce one new intent; leave empty for a top-level brand-new recon direction (it is automatically attached to the task's origin fact)."},
+			"priority":      intp("priority 0-10, default 5"),
 		}),
 		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
 			var a struct {
@@ -1349,6 +1370,9 @@ func (t *ToolSet) proveGoal() actool.CoreTool {
 			}
 			_ = t.ts.Link(ev, db.RelProves, goal)
 			_ = t.ts.SetNodeState(goal, "met")
+			if t.notify != nil {
+				t.notify()
+			}
 			// Each time a goal is marked met, check whether [all goals] of this task are
 			// met; if so, automatically judge the task complete (set GoalMet) — no need to
 			// rely on the model explicitly calling goal_met.
@@ -1939,6 +1963,28 @@ func (t *ToolSet) killWorkTool() actool.CoreTool {
 		})
 }
 
+// setWorkerLimitTool changes dispatch admission for this task. The engine
+// persists the limit and applies it before any worker claims another intent.
+func (t *ToolSet) setWorkerLimitTool() actool.CoreTool {
+	return t.writeExpTool("set_worker_limit", "Set the maximum number of workers executing intents concurrently for this task. Use limit=1 when the user asks for one worker. The limit persists across restarts; excess running work is stopped when lowering to one.",
+		obj(map[string]any{"limit": map[string]any{"type": "integer", "minimum": 1, "description": "Maximum concurrent workers for this task"}}, "limit"),
+		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
+			if t.taskID <= 0 || t.setWorkerLimit == nil {
+				return actool.Errorf("worker limit control is unavailable"), nil
+			}
+			var a struct {
+				Limit int `json:"limit"`
+			}
+			if err := json.Unmarshal(in, &a); err != nil || a.Limit < 1 {
+				return actool.Errorf("limit must be a positive integer"), nil
+			}
+			if err := t.setWorkerLimit(t.taskID, a.Limit); err != nil {
+				return actool.Errorf(err.Error()), nil
+			}
+			return actool.Text(fmt.Sprintf("task worker limit set to %d", a.Limit)), nil
+		})
+}
+
 // steerWorkTool lets the planner inject a mid-run course-correction into a running
 // work WITHOUT killing it: the message reaches the worker before its next tool call,
 // which re-plans its next step (already-gathered context is kept). For in-intent
@@ -2274,7 +2320,7 @@ func (t *ToolSet) listWorkerTraces() actool.CoreTool {
 func (t *ToolSet) PlannerTools() []actool.CoreTool {
 	return []actool.CoreTool{
 		t.graphOverview(), t.listFindings(), t.listFacts(), t.nodeDetail(),
-		t.challengeRecords(),
+		t.challengeRecords(), lookupCTFTools("/usr/local/share/actfex/ctf-tools.json"),
 		// cold-digest §6.1: restore folded cold nodes (digest body → members → detail).
 		t.expandDigest(),
 		t.getWorkerOutput(), t.getWorkerTrace(), t.searchAllWorkerTraces(), t.listGoals(), t.addIntent(), t.proveGoal(), t.goalMet(),

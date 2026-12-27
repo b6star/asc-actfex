@@ -167,6 +167,40 @@ func TestToResponsesInput(t *testing.T) {
 	}
 }
 
+// TestResponsesAccessProgram verifies the Daybreak/cyber access program is sent
+// as access_programs.cyber when configured and omitted when empty.
+func TestResponsesAccessProgram(t *testing.T) {
+	var gotBody map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		_ = json.Unmarshal(raw, &gotBody)
+		w.Header().Set("content-type", "application/json")
+		w.Write([]byte(`{"status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"OK"}]}]}`))
+	}))
+	defer srv.Close()
+
+	p, _ := NewProvider(Config{Format: FormatOpenAIResponses, BaseURL: srv.URL, APIKey: "k", Model: "gpt-6-sol", AccessProgram: "daybreak_blue"})
+	if _, _, _, err := p.Complete(context.Background(), CompletionRequest{Messages: []Message{UserText("go")}}); err != nil {
+		t.Fatalf("Complete err: %v", err)
+	}
+	programs, ok := gotBody["access_programs"].(map[string]any)
+	if !ok {
+		t.Fatalf("access_programs missing from request body: %+v", gotBody)
+	}
+	if programs["cyber"] != "daybreak_blue" {
+		t.Fatalf("access_programs.cyber=%v, want daybreak_blue", programs["cyber"])
+	}
+
+	gotBody = nil
+	p2, _ := NewProvider(Config{Format: FormatOpenAIResponses, BaseURL: srv.URL, APIKey: "k", Model: "gpt-6-sol"})
+	if _, _, _, err := p2.Complete(context.Background(), CompletionRequest{Messages: []Message{UserText("go")}}); err != nil {
+		t.Fatalf("Complete err: %v", err)
+	}
+	if _, exists := gotBody["access_programs"]; exists {
+		t.Fatalf("access_programs must be omitted when empty: %+v", gotBody)
+	}
+}
+
 // event wraps a data payload with a named SSE event line (Responses uses these).
 func event(name, data string) string { return "event: " + name + "\ndata: " + data + "\n" }
 

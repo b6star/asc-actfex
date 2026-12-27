@@ -24,11 +24,11 @@ var noTargetTools = toolSet(
 	// exploration graph, assets, findings, goals (agent.ToolSet)
 	"graph_overview", "list_findings", "list_facts", "node_detail", "expand_digest",
 	"get_worker_output", "get_worker_trace", "search_all_worker_traces",
-	"add_hint", "add_intent", "steer_work", "kill_work",
+	"add_hint", "add_intent", "steer_work", "kill_work", "set_worker_limit",
 	"set_goals", "set_constraints", "list_goals", "prove_goal", "goal_met",
 	"insert_assets", "add_company_scope", "add_task_scope", "list_assets",
 	"list_untested_assets", "list_companies", "report_finding", "record_fact",
-	"list_challenge_records", "record_challenge",
+	"list_challenge_records", "record_challenge", "lookup_ctf_tools",
 	"save_task_credential", "list_task_credentials", "ingest_bbot", "record_coverage",
 	// cross-task orchestration, findings and retests (server)
 	"list_tasks", "list_llm_profiles", "spawn_task", "pause_task", "get_task_graph",

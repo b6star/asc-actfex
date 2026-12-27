@@ -684,12 +684,34 @@ export interface Activity {
 export interface LiveAgent {
   session: string;
   worker: string;
+  role?: "main" | "planner" | "worker" | string;
   intent_id?: string;
+  assigned_work?: string;
   state: "running" | "finished" | "interrupted";
   tool?: string;
+  last_report?: string;
+  last_error?: string;
   started_at: string;
   last_at: string;
   ended_at?: string;
+}
+
+export interface PlannerRound {
+  plan_id: number;
+  plan_revision: number;
+  status: "saved" | "failed" | "stale" | string;
+  is_current: boolean;
+  graph_revision: string;
+  node_count: number;
+  edge_count: number;
+  input_bytes: number;
+  input_tokens_estimated: number;
+  provider_input_tokens: number;
+  provider_output_tokens: number;
+  unresolved?: string[];
+  hold_reasons?: string[];
+  error?: string;
+  updated_at: string;
 }
 
 export interface LLMAuditProfile {
@@ -1097,6 +1119,8 @@ export interface LLMProfile {
   session_header_key?: string;
   // Custom User-Agent: when non-empty, every outbound LLM request overrides its User-Agent header with this value. "" = do not override (keep the default UA).
   user_agent?: string;
+  // OpenAI Daybreak access program for ChatGPT OAuth profiles: ""=not sent | "daybreak_blue" | "daybreak_red" | "standard".
+  access_program?: string;
   // This profile's retry overrides (connect / empty response / same-provider safety window). Empty / all zeros = follow the global policy.
   retry?: LLMRetryOverride;
 }

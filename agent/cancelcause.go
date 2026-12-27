@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 )
 
 // AbortCause names why an agent run's context was cancelled. Every cancellation
@@ -25,6 +26,15 @@ func Causef(code, short, format string, args ...any) *AbortCause {
 	return &AbortCause{Code: code, Short: short, Text: fmt.Sprintf(format, args...)}
 }
 
+func WorkPausedForOperator(workerName string) *AbortCause {
+	label := "The Worker"
+	if number, ok := strings.CutPrefix(workerName, "work#"); ok && number != "" {
+		label = "Worker #" + number
+	}
+	return Causef("work_paused_for_operator", label+" paused this intent while waiting for operator input",
+		"%s requested operator input and paused this intent. Reply to the question to resume it.", label)
+}
+
 var (
 	// Task-level execution context.
 	AbortPausedByUser = cause("paused_by_user", "The user paused the task",
@@ -35,14 +45,14 @@ var (
 		"The task is being deleted (DELETE /api/tasks/{id}); the deletion barrier has cancelled the task's running Planner, Worker, and main agent; this run's results will not be used")
 	AbortPausedOnReload = cause("paused_on_reload", "Restored the paused state on startup",
 		"On startup the backend restored the task pause from the state persisted in the database. This run was cancelled; normally no agent is running during the restore phase")
-	AbortGoalMet = cause("goal_met", "The planner judged the task goals met",
-		"The planner judged the task goals met and set the task to done, then cancelled the Workers still running; these intents are marked stopped, not failed")
+	AbortGoalMet = cause("goal_met", "The main agent judged the goals met",
+		"The main agent judged the task goals met and set the task to done, then cancelled the Workers still running; these intents are marked stopped, not failed")
 	AbortSettleDrainTimeout = cause("settle_drain_timeout", "Task timeout wrap-up wait expired",
 		"After the task hit timeout it waited for running Workers to wrap up gracefully, but the 90-second drain grace was still not enough, so a hard cancel was performed; intents are marked exhausted, and facts and assets already written during wrap-up are kept")
 
 	// Per-work context.
-	AbortKilledByPlanner = cause("killed_by_planner", "The planner terminated this intent",
-		"The planner actively terminated this intent via kill_work, usually meaning the direction went off track or is no longer worth pursuing; the intent is marked stopped and is not automatically re-claimed")
+	AbortKilledByPlanner = cause("killed_by_planner", "The main agent stopped this intent",
+		"The main agent stopped this intent via kill_work or reduced the worker limit; the intent is marked stopped and is not automatically re-claimed")
 	AbortWorkPausedByUser = cause("work_paused_by_user", "The user paused this Worker intent",
 		"The user paused a running Worker. This call was cancelled and the intent turned paused; all recorded intents, facts, vulnerabilities, and activity records are kept, and execution restarts from scratch after resuming")
 	AbortWorkCancelledByUser = cause("work_cancelled_by_user", "The user deleted this Worker intent",
@@ -61,6 +71,8 @@ var (
 		"When the user paused the task, the running main agent conversation was cancelled along with it. Activity records already produced are kept; this turn's messages are not automatically replayed after the task resumes")
 	AbortChatTurnFinished = cause("chat_turn_finished", "Turn finished normally; context released",
 		"This conversation turn finished normally, and the server is releasing that turn's context resources. This is not an interruption; if it appears in an interruption message, the cancel and finish events raced")
+	AbortReviewPreempted = cause("review_preempted_by_user", "Review yielded to a user message",
+		"A new user message arrived during the automatic main-agent review. That review was cancelled so the main agent can handle the user first; the task will be reviewed again afterward")
 
 	// Process-level and per-run hard backstop.
 	AbortShutdown = cause("shutdown", "The backend process is shutting down",

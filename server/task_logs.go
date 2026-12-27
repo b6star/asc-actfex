@@ -11,6 +11,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -38,7 +39,29 @@ func (s *Server) taskLiveAgents(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, "could not load agent activity")
 		return
 	}
-	writeJSON(w, 200, map[string]any{"agents": agents})
+	out := map[string]any{"agents": agents}
+	if taskID, err := strconv.ParseInt(id, 10, 64); err == nil && taskID > 0 && s.m.pg != nil {
+		if p, err := s.m.pg.LatestPlannerRound(r.Context(), taskID); err == nil && p != nil {
+			out["round"] = map[string]any{
+				"plan_id":                p.ID,
+				"plan_revision":          p.Revision,
+				"status":                 p.Status,
+				"is_current":             p.IsCurrent,
+				"graph_revision":         p.GraphRevision,
+				"node_count":             p.NodeCount,
+				"edge_count":             p.EdgeCount,
+				"input_bytes":            p.InputBytes,
+				"input_tokens_estimated": p.InputTokensEst,
+				"provider_input_tokens":  p.ProviderInput,
+				"provider_output_tokens": p.ProviderOutput,
+				"unresolved":             p.Unresolved,
+				"hold_reasons":           p.HoldReasons,
+				"error":                  p.Error,
+				"updated_at":             p.CreatedAt,
+			}
+		}
+	}
+	writeJSON(w, 200, out)
 }
 
 type taskLogFile struct {

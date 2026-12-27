@@ -50,6 +50,8 @@ const genericWrapupTurns = 10
 
 const plannerWrapUpDefault = "Your turn budget for THIS planning round is about to run out — note that only [this round] ends; the system will wake you again as the situation changes to keep planning, the task is not terminated, and you don't need to converge the whole plan here. Land the conclusions this round has already figured out — don't let this round go to waste — but [don't force intents just for the wrap-up] (0 intents this round is still a perfectly normal outcome): (1) if you've identified exploration directions [due for dispatch now], submit them with one add_intent batch call (don't sit on ones you've figured out); (2) for goals proven met by some finding/fact, call prove_goal to mark met (don't miss any); (3) if you've identified a serial exploit chain needing steps, record it with TodoWrite so you can continue dispatching at the next wake. Finish the round directly when done; no summary text needed."
 
+const mainReviewWrapUpDefault = "This automatic main-agent review turn is ending; the task continues. Save any useful decision now: submit a due, nonduplicate intent, steer existing work, or prove a goal backed by evidence. Do not create work merely to use the remaining turns. Finish this review when there is no useful action."
+
 const mainAgentWrapUpDefault = "Your turn budget is about to run out and this interaction is about to end. Do not start any new exploration/operation. Please summarize for the user **in a single standalone sentence of plain text**: current progress, key conclusions, and the suggested next step."
 
 const genericWrapUpDefault = "You are about to be terminated because your budget is exhausted. First write back completed-but-unpersisted results, then summarize **in a single standalone sentence of plain text** what you did and which key conclusions you reached (this sentence is shown as this run's result)."
@@ -184,6 +186,20 @@ func wrapupSettlementForTask(agentKey string, disabledTools []string, clamped bo
 			}
 			st.MaxTurns = resolveTaskTimeoutTurns(agentKey)
 		}
+	}
+	return st
+}
+
+// Automatic main-agent reviews inherit user-configured planner round/timeout
+// settings, while replacing the old built-in round prompt that references
+// planning-only tools the unified role does not expose.
+func wrapupSettlementForMainReview(clamped bool) *harness.Settlement {
+	st := wrapupSettlementForTask("planner", nil, clamped)
+	if st.Prompt == plannerWrapUpDefault {
+		st.Prompt = mainReviewWrapUpDefault
+	}
+	if st.PromptByReason != nil && st.PromptByReason[harness.ReasonMaxTurns] == plannerWrapUpDefault {
+		st.PromptByReason[harness.ReasonMaxTurns] = mainReviewWrapUpDefault
 	}
 	return st
 }

@@ -146,6 +146,17 @@ func DecomposeGoalsWithProvider(ctx context.Context, prov llm.Provider, dataDir,
 	if d := strings.TrimSpace(desc); d != "" {
 		userMsg += "\n\nTask description (background information, may include target scope / flag count / engagement notes; for reference only — do not invent anything it does not mention):\n" + d
 	}
+	if ts != nil {
+		snap, snapErr := ts.TaskGraphSnapshot(ctx, taskID, db.GraphReadOptions{})
+		if snapErr != nil {
+			return nil // incomplete graph input aborts the normal planning call
+		}
+		statuses, _ := ts.TaskWorkerStatuses(ctx)
+		reports, _ := ts.UnreviewedReports(ctx, taskID)
+		current, _ := ts.CurrentPlannerPlan(ctx, taskID)
+		env := newDataEnvelope()
+		userMsg += env.intro() + renderPlannerGraphContext(snap, statuses, reports, current, env)
+	}
 	// Use captureRun so every LLM step is emitted as an activity record (visible in
 	// the plan tab under the round-0 marker). Falls back gracefully when emit is nil.
 	captureEmit := func(r db.Activity) {

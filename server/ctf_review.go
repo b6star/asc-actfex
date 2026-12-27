@@ -180,7 +180,16 @@ func (s *Server) ctfReviewPreview(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "record is not a file artifact")
 		return
 	}
-	resolved, err := resolveChallengeArtifact(db.TaskWorkspaceDir(s.m.dir, task.ID, task.CTFName), record.Metadata.Path)
+	recordedPath := record.Metadata.Path
+	if member := r.URL.Query().Get("member"); member != "" {
+		index, err := strconv.Atoi(member)
+		if err != nil || index < 0 || index >= len(record.Metadata.Members) {
+			writeErr(w, 400, "invalid artifact member")
+			return
+		}
+		recordedPath = record.Metadata.Members[index].Path
+	}
+	resolved, err := resolveChallengeArtifact(db.TaskWorkspaceDir(s.m.dir, task.ID, task.CTFName), recordedPath)
 	if errors.Is(err, errChallengeArtifactOutside) {
 		writeErr(w, 403, "artifact file is outside this task workspace")
 		return

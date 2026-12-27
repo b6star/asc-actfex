@@ -14,38 +14,40 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/internal/chatgptcheck"
 	"github.com/google/uuid"
 )
 
 const (
 	chatGPTCallbackPath = chatgptcheck.CallbackPath
-	chatGPTCheckTTL = 5 * time.Minute
-	maxChatGPTChecks = 16
+	chatGPTCheckTTL     = 5 * time.Minute
+	maxChatGPTChecks    = 16
 )
 
 type chatGPTCheckState struct {
-	dataDir string
-	store *chatgptcheck.Store
-	mu sync.Mutex
+	dataDir  string
+	store    *chatgptcheck.Store
+	mu       sync.Mutex
 	attempts map[string]*chatGPTAttempt
 }
 
 type chatGPTAttempt struct {
-	owner [32]byte
+	owner                            [32]byte
 	state, nonce, verifier, redirect string
-	expires time.Time
-	result chatGPTCheckResult
-	registration chatgptcheck.Registration
+	expires                          time.Time
+	result                           chatGPTCheckResult
+	registration                     chatgptcheck.Registration
 }
 
 type chatGPTCheckResult struct {
-	Status string `json:"status"`
-	Model string `json:"model,omitempty"`
-	Error string `json:"error,omitempty"`
-	Models []chatgptcheck.Model `json:"models,omitempty"`
-	ExpiresAt *time.Time `json:"expires_at,omitempty"`
-	RefreshExpiresAt *time.Time `json:"refresh_expires_at,omitempty"`
+	Status           string               `json:"status"`
+	AuthorizationURL string               `json:"authorization_url,omitempty"`
+	Model            string               `json:"model,omitempty"`
+	Error            string               `json:"error,omitempty"`
+	Models           []chatgptcheck.Model `json:"models,omitempty"`
+	ExpiresAt        *time.Time           `json:"expires_at,omitempty"`
+	RefreshExpiresAt *time.Time           `json:"refresh_expires_at,omitempty"`
 }
 
 func chatGPTLocalOrigin(r *http.Request) (string, bool) {
@@ -68,9 +70,13 @@ func (s *Server) startChatGPTCheck(w http.ResponseWriter, r *http.Request) {
 	check.mu.Lock()
 	defer check.mu.Unlock()
 	now := time.Now()
+	owner := sha256.Sum256([]byte(extractToken(r)))
 	for id, attempt := range check.attempts {
 		if !now.Before(attempt.expires) {
 			delete(check.attempts, id)
+		} else if attempt.owner == owner && (attempt.result.Status == "waiting" || attempt.result.Status == "checking") {
+			writeJSON(w, http.StatusOK, map[string]string{"id": id, "authorization_url": attempt.result.AuthorizationURL})
+			return
 		}
 	}
 	if len(check.attempts) >= maxChatGPTChecks {
@@ -84,7 +90,8 @@ func (s *Server) startChatGPTCheck(w http.ResponseWriter, r *http.Request) {
 	}
 	id := uuid.NewString()
 	redirect := origin + chatGPTCallbackPath
-	registration, err := check.store.Registration()
+	replaceRegistration := r.URL.Query().Get("registration") == "new"
+	registration, err := check.store.Registration(replaceRegistration)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "Could not load the local ChatGPT registration.")
 		return
@@ -94,10 +101,10 @@ func (s *Server) startChatGPTCheck(w http.ResponseWriter, r *http.Request) {
 		check.attempts = make(map[string]*chatGPTAttempt)
 	}
 	check.attempts[id] = &chatGPTAttempt{
-		owner: sha256.Sum256([]byte(extractToken(r))),
+		owner: owner,
 		state: state, nonce: nonce, verifier: verifier, redirect: redirect,
-		expires: now.Add(chatGPTCheckTTL),
-		result: chatGPTCheckResult{Status: "waiting"},
+		expires:      now.Add(chatGPTCheckTTL),
+		result:       chatGPTCheckResult{Status: "waiting", AuthorizationURL: authURL},
 		registration: registration,
 	}
 	writeJSON(w, http.StatusCreated, map[string]string{"id": id, "authorization_url": authURL})
@@ -161,8 +168,9 @@ func (s *Server) testChatGPTModel(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var input struct {
-		Model string
-		Manual bool
+		Model         string `json:"model"`
+		Manual        bool   `json:"manual"`
+		AccessProgram string `json:"access_program"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 2048)).Decode(&input); err != nil {
 		writeErr(w, http.StatusBadRequest, "Select a ChatGPT model.")
@@ -171,6 +179,11 @@ func (s *Server) testChatGPTModel(w http.ResponseWriter, r *http.Request) {
 	input.Model = strings.TrimSpace(input.Model)
 	if input.Model == "" || (input.Manual && !chatgptcheck.ValidModelID(input.Model)) {
 		writeErr(w, http.StatusBadRequest, "Enter a valid ChatGPT model ID.")
+		return
+	}
+	accessProgram, valid := agent.NormalizeAccessProgram(input.AccessProgram)
+	if !valid {
+		writeErr(w, http.StatusBadRequest, "Select a valid Daybreak access program.")
 		return
 	}
 	connection, err := s.chatGPTCheck.store.Current()
@@ -186,7 +199,7 @@ func (s *Server) testChatGPTModel(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "Select a model available to the connected account.")
 		return
 	}
-	if err := connection.CheckModel(input.Model); err != nil {
+	if err := connection.CheckModel(input.Model, accessProgram); err != nil {
 		writeErr(w, http.StatusBadGateway, err.Error())
 		return
 	}
@@ -228,12 +241,17 @@ func (s *Server) finishChatGPTCheck(w http.ResponseWriter, r *http.Request) {
 			attempt.result = chatGPTCheckResult{Status: "failed", Error: "OpenAI returned a different ChatGPT registration."}
 		} else if query.Get("error") != "" || code == "" || clientID == "" || clientID == chatgptcheck.DynamicClientID {
 			attempt.result = chatGPTCheckResult{Status: "failed", Error: "ChatGPT sign-in was declined or incomplete."}
-		} else {
+		} else if registration.ClientID == "" {
+			if err := check.store.RememberRegistration(clientID); err != nil {
+				attempt.result = chatGPTCheckResult{Status: "failed", Error: "Could not retain the issued ChatGPT registration locally."}
+			}
+		}
+		if attempt.result.Status == "waiting" {
 			attempt.result = chatGPTCheckResult{Status: "checking"}
 			go func() {
 				connection, err := chatgptcheck.Connect(code, clientID, redirect, verifier, nonce, registration.Subject)
 				if err == nil {
-					if saveErr := check.store.Save(connection); saveErr != nil {
+					if saveErr := check.store.Save(connection, registration.ClientID == ""); saveErr != nil {
 						err = errors.New("Could not save the encrypted ChatGPT connection locally.")
 					}
 				}

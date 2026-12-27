@@ -173,6 +173,11 @@ CREATE TABLE IF NOT EXISTS exploration_nodes (
     exploration_id BIGINT NOT NULL REFERENCES explorations(id) ON DELETE CASCADE,
     kind           TEXT NOT NULL,
     payload        JSONB NOT NULL DEFAULT '{}',
+    -- summary is written with the node (one safe, independently understandable
+    -- sentence); summary_status records whether it is current, a read-time
+    -- fallback, or unavailable. Legacy rows start empty and are derived on read.
+    summary        TEXT NOT NULL DEFAULT '',
+    summary_status TEXT NOT NULL DEFAULT '',
     priority       INT  NOT NULL DEFAULT 0,
     state          TEXT NOT NULL DEFAULT 'open',
     origin         TEXT,
@@ -193,6 +198,8 @@ CREATE TABLE IF NOT EXISTS exploration_nodes (
         (kind='digest'  AND state IN ('active','superseded'))
     )
 );
+ALTER TABLE exploration_nodes ADD COLUMN IF NOT EXISTS summary TEXT NOT NULL DEFAULT '';
+ALTER TABLE exploration_nodes ADD COLUMN IF NOT EXISTS summary_status TEXT NOT NULL DEFAULT '';
 ALTER TABLE exploration_nodes ADD COLUMN IF NOT EXISTS blocked_reason TEXT;
 -- Intent soft delete: when state='deleted', delete_reason records the user-provided deletion reason.
 ALTER TABLE exploration_nodes ADD COLUMN IF NOT EXISTS delete_reason TEXT;
@@ -405,6 +412,9 @@ CREATE TABLE IF NOT EXISTS llm_profiles (
     session_header_key TEXT NOT NULL DEFAULT '',
     -- Custom User-Agent: when non-empty, every outbound LLM request overrides the User-Agent header with this value. ''=do not override (keep the default UA).
     user_agent       TEXT NOT NULL DEFAULT '',
+    -- OpenAI access program for ChatGPT OAuth profiles (sent as access_programs.cyber):
+    -- '' = omit (server default), 'daybreak_blue', 'daybreak_red' or 'standard'.
+    access_program   TEXT NOT NULL DEFAULT '',
     -- Retry overrides: attempts 0=use global default / -1=disable / >0=use this value; interval 0=use default exponential backoff / >0=fixed milliseconds.
     -- The three groups correspond to connect retry, empty-response retry, and same-provider safe-window retry; see the ALTER comment below.
     retry_connect_attempts    INTEGER NOT NULL DEFAULT 0,
@@ -449,6 +459,11 @@ ALTER TABLE llm_profiles ADD  CONSTRAINT llm_profiles_max_tokens_check
 ALTER TABLE llm_profiles ADD COLUMN IF NOT EXISTS session_header_key TEXT NOT NULL DEFAULT '';
 -- Custom User-Agent; backfills old databases. Default '' = do not override (keep the default UA); old configs behave unchanged.
 ALTER TABLE llm_profiles ADD COLUMN IF NOT EXISTS user_agent TEXT NOT NULL DEFAULT '';
+-- OpenAI access program (ChatGPT OAuth Daybreak support); backfills old databases. Default '' = omit access_programs.
+ALTER TABLE llm_profiles ADD COLUMN IF NOT EXISTS access_program TEXT NOT NULL DEFAULT '';
+ALTER TABLE llm_profiles DROP CONSTRAINT IF EXISTS llm_profiles_access_program_check;
+ALTER TABLE llm_profiles ADD  CONSTRAINT llm_profiles_access_program_check
+    CHECK (access_program IN ('','daybreak_blue','daybreak_red','standard'));
 
 -- Per-profile retry overrides (see the LLM retry design doc). Each of the three groups is a pair of
 -- "attempts + fixed interval" with unified semantics: attempts 0=use the global default, -1=disable this layer's
@@ -554,6 +569,11 @@ CREATE TABLE IF NOT EXISTS tasks (
 );
 CREATE INDEX IF NOT EXISTS idx_tasks_alive  ON tasks(created_at DESC) WHERE deleted_at IS NULL;
 CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status)          WHERE deleted_at IS NULL;
+-- Per-task worker admission. Absent row uses the globally configured pool size.
+CREATE TABLE IF NOT EXISTS task_worker_limits (
+    task_id BIGINT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
+    worker_limit INTEGER NOT NULL CHECK (worker_limit > 0)
+);
 DROP TRIGGER IF EXISTS trg_tasks_upd ON tasks;
 CREATE TRIGGER trg_tasks_upd BEFORE UPDATE ON tasks
     FOR EACH ROW EXECUTE FUNCTION set_updated_at();
@@ -1645,3 +1665,71 @@ CREATE UNIQUE INDEX IF NOT EXISTS ctf_review_candidate_unique ON ctf_review_reco
     (task_id, parent_id, (metadata->>'value')) WHERE kind = 'flag_candidate';
 CREATE UNIQUE INDEX IF NOT EXISTS ctf_review_web_unique ON ctf_review_records
     (task_id, web_asset_id) WHERE kind = 'web_asset';
+
+-- Structured worker reports. The engine records one per settled worker run
+-- (derived from the result when no explicit structured report exists) and keeps
+-- a no_report row when a worker stopped without one. report_key deduplicates
+-- identical resend/retry writes inside one task.
+CREATE TABLE IF NOT EXISTS task_worker_reports (
+    id            BIGSERIAL PRIMARY KEY,
+    task_id       BIGINT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    intent_id     BIGINT NOT NULL,
+    worker        TEXT NOT NULL DEFAULT '',
+    report_key    TEXT NOT NULL,
+    question      TEXT NOT NULL DEFAULT '',
+    observations  TEXT NOT NULL DEFAULT '',
+    interpretation TEXT NOT NULL DEFAULT '',
+    unconfirmed   TEXT NOT NULL DEFAULT '',
+    evidence_ids  JSONB NOT NULL DEFAULT '[]'::jsonb,
+    report_state  TEXT NOT NULL DEFAULT 'reported'
+                  CHECK (report_state IN ('reported','no_report')),
+    status        TEXT NOT NULL DEFAULT 'unreviewed'
+                  CHECK (status IN ('unreviewed','reviewed')),
+    reviewed_plan_id BIGINT,
+    created_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
+    reviewed_at   TIMESTAMPTZ,
+    UNIQUE (task_id, report_key)
+);
+CREATE INDEX IF NOT EXISTS idx_worker_reports_task_status
+    ON task_worker_reports(task_id, status, id);
+CREATE INDEX IF NOT EXISTS idx_worker_reports_intent
+    ON task_worker_reports(task_id, intent_id, id DESC);
+
+-- Planner plan/decision history. Every successful planning round inserts a new
+-- current row and atomically acknowledgess the exact reports it consumed via
+-- task_plan_reports. Failed or stale rounds are kept as non-current rows for
+-- diagnosis without overwriting the existing current plan or report statuses.
+CREATE TABLE IF NOT EXISTS task_plans (
+    id                  BIGSERIAL PRIMARY KEY,
+    task_id             BIGINT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    revision            BIGINT NOT NULL DEFAULT 0,
+    round_key           TEXT NOT NULL,
+    status              TEXT NOT NULL DEFAULT 'saved'
+                        CHECK (status IN ('saved','failed','stale')),
+    is_current          BOOLEAN NOT NULL DEFAULT false,
+    decision            TEXT NOT NULL DEFAULT '',
+    graph_revision      TEXT NOT NULL DEFAULT '',
+    instruction_version TEXT NOT NULL DEFAULT '',
+    node_count          INTEGER NOT NULL DEFAULT 0,
+    edge_count          INTEGER NOT NULL DEFAULT 0,
+    input_bytes         BIGINT NOT NULL DEFAULT 0,
+    input_tokens_estimated INTEGER NOT NULL DEFAULT 0,
+    provider_input_tokens  INTEGER NOT NULL DEFAULT 0,
+    provider_output_tokens INTEGER NOT NULL DEFAULT 0,
+    linked_report_ids   JSONB NOT NULL DEFAULT '[]'::jsonb,
+    unresolved          JSONB NOT NULL DEFAULT '[]'::jsonb,
+    hold_reasons        JSONB NOT NULL DEFAULT '[]'::jsonb,
+    error               TEXT NOT NULL DEFAULT '',
+    created_at          TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE (task_id, round_key)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_task_plans_current
+    ON task_plans(task_id) WHERE is_current;
+CREATE INDEX IF NOT EXISTS idx_task_plans_task_created
+    ON task_plans(task_id, id DESC);
+
+CREATE TABLE IF NOT EXISTS task_plan_reports (
+    plan_id   BIGINT NOT NULL REFERENCES task_plans(id) ON DELETE CASCADE,
+    report_id BIGINT NOT NULL REFERENCES task_worker_reports(id) ON DELETE CASCADE,
+    PRIMARY KEY (plan_id, report_id)
+);

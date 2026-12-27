@@ -1883,6 +1883,14 @@ func (s *Server) pgSaveProfile(w http.ResponseWriter, r *http.Request) {
 		if strings.TrimSpace(p.BaseURL) == "" {
 			p.BaseURL = agent.DefaultChatGPTBaseURL
 		}
+		accessProgram, ok := agent.NormalizeAccessProgram(p.AccessProgram)
+		if !ok {
+			writeErr(w, 400, "Select a valid Daybreak access program.")
+			return
+		}
+		p.AccessProgram = accessProgram
+	} else {
+		p.AccessProgram = ""
 	}
 	// Output cap: negative values are meaningless, clamp to zero (= do not send the
 	// field). The field-name switch only matters for Chat Completions — anthropic and
@@ -1989,7 +1997,7 @@ func (s *Server) restoreTasksAfterProfileDelete(pg *db.DB) {
 				// or clear the explicit chain and restore its Agent/global fallback.
 				// Resume only intents that were blocked by the exhausted chain; a
 				// paused task remains paused and terminal tasks remain immutable.
-				if !isTerminalStatus(task.lifecycleSnapshot().Status) && s.taskRuntimeAvailable(task, "planner", "worker") {
+				if !isTerminalStatus(task.lifecycleSnapshot().Status) && s.taskRuntimeAvailable(task, "mainagent", "worker") {
 					if _, reopenErr := task.Store.ReopenIntentsByBlockedReason(db.IntentBlockedLLMQuota); reopenErr != nil {
 						log.Printf("[llm-profile] task %s reopen quota-blocked intents after profile delete: %v", task.ID, reopenErr)
 					}

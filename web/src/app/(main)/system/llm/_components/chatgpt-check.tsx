@@ -14,12 +14,13 @@ type CheckResult = {
   model?: string;
   models?: { slug: string; display_name: string }[];
   error?: string;
+  authorization_url?: string;
   expires_at?: string;
   refresh_expires_at?: string;
 };
 
 const endpoint = "/llm/chatgpt-check";
-const storageKey = "actfex-chatgpt-check-id";
+const storageKey = "actfex-chatgpt-sign-in-attempt";
 const manualModelOption = ":manual:";
 const expiryClock = new Intl.DateTimeFormat("en-US", {
   timeZone: "Asia/Seoul",
@@ -62,6 +63,7 @@ export function ChatGPTCheckPanel() {
   const [starting, setStarting] = useState(false);
   const [model, setModel] = useState("");
   const [manualModel, setManualModel] = useState("");
+  const [accessProgram, setAccessProgram] = useState("");
   const [testing, setTesting] = useState(false);
   const [testMessage, setTestMessage] = useState("");
   const [loaded, setLoaded] = useState(false);
@@ -85,6 +87,9 @@ export function ChatGPTCheckPanel() {
         });
         if (controller.signal.aborted) return;
         setResult(next);
+        if (id && next.status === "waiting" && next.authorization_url) {
+          setAttempt({ id, authorization_url: next.authorization_url });
+        }
         if (id && next.status === "connected") {
           sessionStorage.removeItem(storageKey);
           setAttemptId(undefined);
@@ -115,12 +120,13 @@ export function ChatGPTCheckPanel() {
     setResult(undefined);
     setModel("");
     setManualModel("");
+    setAccessProgram("");
     setTestMessage("");
     sessionStorage.removeItem(storageKey);
     try {
       const next = await http<StartedCheck>(endpoint, { method: "POST" });
       setResult({ status: "waiting" });
-      setAttempt(next);
+      if (next.authorization_url) setAttempt(next);
       setAttemptId(next.id);
       sessionStorage.setItem(storageKey, next.id);
     } catch (error) {
@@ -140,7 +146,7 @@ export function ChatGPTCheckPanel() {
     try {
       const response = await http<CheckResult>(`${endpoint}/test`, {
         method: "POST",
-        body: JSON.stringify({ model: selectedModel, manual }),
+        body: JSON.stringify({ model: selectedModel, manual, access_program: accessProgram }),
       });
       setTestMessage(`Connection verified. Model: ${response.model}`);
       setRetry((value) => value + 1);
@@ -203,6 +209,27 @@ export function ChatGPTCheckPanel() {
                 />
               </div>
             )}
+            <Label htmlFor="chatgpt-check-access-program">Daybreak access</Label>
+            <select
+              id="chatgpt-check-access-program"
+              className="block w-full max-w-sm rounded-md border bg-background px-3 py-2 text-sm"
+              value={accessProgram}
+              disabled={testing}
+              onChange={(event) => {
+                setAccessProgram(event.target.value);
+                setTestMessage("");
+              }}
+            >
+              <option value="">Off (default)</option>
+              <option value="daybreak_blue">Daybreak Blue (general-purpose models)</option>
+              <option value="daybreak_red">Daybreak Red (cyber models)</option>
+              <option value="standard">Standard safeguards</option>
+            </select>
+            <p className="max-w-sm text-muted-foreground text-xs">
+              Sends <code>access_programs.cyber</code> when testing. Use Daybreak Blue for general-purpose models or
+              Daybreak Red for cyber models; an OpenAI-approved ChatGPT account is required. Enter cyber model IDs (e.g.{" "}
+              <code>gpt-6.2-cyber</code>) manually.
+            </p>
             <Button type="button" disabled={!selectedModel || testing} onClick={() => void testModel()}>
               {testing ? "Checking model response…" : "Test selected model"}
             </Button>

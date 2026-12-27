@@ -6,14 +6,18 @@ import (
 )
 
 type LiveAgent struct {
-	Session   string     `json:"session"`
-	Worker    string     `json:"worker"`
-	IntentID  string     `json:"intent_id,omitempty"`
-	State     string     `json:"state"`
-	Tool      string     `json:"tool,omitempty"`
-	StartedAt time.Time  `json:"started_at"`
-	LastAt    time.Time  `json:"last_at"`
-	EndedAt   *time.Time `json:"ended_at,omitempty"`
+	Session      string     `json:"session"`
+	Worker       string     `json:"worker"`
+	Role         string     `json:"role,omitempty"`
+	IntentID     string     `json:"intent_id,omitempty"`
+	AssignedWork string     `json:"assigned_work,omitempty"`
+	State        string     `json:"state"`
+	Tool         string     `json:"tool,omitempty"`
+	LastReport   string     `json:"last_report,omitempty"`
+	LastError    string     `json:"last_error,omitempty"`
+	StartedAt    time.Time  `json:"started_at"`
+	LastAt       time.Time  `json:"last_at"`
+	EndedAt      *time.Time `json:"ended_at,omitempty"`
 }
 
 // LiveAgents uses persisted run boundaries so a quiet agent stays visible even
@@ -81,5 +85,95 @@ ORDER BY (b.kind='agent_start' AND b.created_at >= $2) DESC, b.id DESC`, s.expID
 		}
 		out = append(out, a)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	s.enrichLiveAgents(context.Background(), out)
+	return out, nil
+}
+
+func (s *ExplorationStore) enrichLiveAgents(ctx context.Context, agents []LiveAgent) {
+	if len(agents) == 0 {
+		return
+	}
+	intentSummary := map[int64]string{}
+	if rows, err := s.db.QueryContext(ctx, `SELECT id, COALESCE(payload->>'summary', payload->>'text', '')
+		FROM exploration_nodes WHERE exploration_id=$1 AND kind='intent'`, s.expID); err == nil {
+		for rows.Next() {
+			var id int64
+			var summary string
+			if rows.Scan(&id, &summary) == nil {
+				intentSummary[id] = CleanGraphSummary(summary)
+			}
+		}
+		rows.Close()
+	}
+	var taskID int64
+	_ = s.db.QueryRowContext(ctx, `SELECT id FROM tasks WHERE exploration_id=$1 AND deleted_at IS NULL LIMIT 1`, s.expID).Scan(&taskID)
+	lastReport := map[int64]string{}
+	lastError := map[int64]string{}
+	if taskID > 0 {
+		if rows, err := s.db.QueryContext(ctx, `SELECT DISTINCT ON (intent_id) intent_id,
+			COALESCE(NULLIF(observations,''), question, ''), report_state
+			FROM task_worker_reports WHERE task_id=$1 ORDER BY intent_id, id DESC`, taskID); err == nil {
+			for rows.Next() {
+				var id int64
+				var text, state string
+				if rows.Scan(&id, &text, &state) == nil {
+					if state == "no_report" || text == "" {
+						lastReport[id] = "No report"
+					} else {
+						lastReport[id] = CleanGraphSummary(text)
+					}
+				}
+			}
+			rows.Close()
+		}
+	}
+	if rows, err := s.db.QueryContext(ctx, `SELECT DISTINCT ON (node_id) node_id, COALESCE(summary,'')
+		FROM activity WHERE exploration_id=$1 AND node_id IS NOT NULL AND kind='result' AND is_error
+		ORDER BY node_id, id DESC`, s.expID); err == nil {
+		for rows.Next() {
+			var id int64
+			var summary string
+			if rows.Scan(&id, &summary) == nil {
+				lastError[id] = CleanGraphSummary(summary)
+			}
+		}
+		rows.Close()
+	}
+	for i := range agents {
+		a := &agents[i]
+		switch a.Worker {
+		case "mainagent":
+			a.Role = "main"
+			if a.AssignedWork == "" {
+				a.AssignedWork = "Task conversation"
+			}
+		case "planner":
+			a.Role = "planner"
+			if a.AssignedWork == "" {
+				a.AssignedWork = "Planning round"
+			}
+		default:
+			a.Role = "worker"
+		}
+		if a.IntentID != "" {
+			var id int64
+			for _, r := range a.IntentID {
+				if r < '0' || r > '9' {
+					id = 0
+					break
+				}
+				id = id*10 + int64(r-'0')
+			}
+			if id > 0 {
+				a.AssignedWork = intentSummary[id]
+				if a.Role == "worker" {
+					a.LastReport = lastReport[id]
+					a.LastError = lastError[id]
+				}
+			}
+		}
+	}
 }

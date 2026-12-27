@@ -3,12 +3,41 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"os"
 	"strconv"
 	"strings"
 
 	"github.com/Autumn-27/artex/db"
 	actool "github.com/Autumn-27/norma/tool"
 )
+
+// Only the planner requests this build-verified inventory. The category is a
+// map key, never a file name or a command supplied by the model.
+func lookupCTFTools(catalogPath string) actool.CoreTool {
+	return readTool("lookup_ctf_tools",
+		"Look up one category of preinstalled commands and Python imports in the ACTFEX image only when a specific tool choice is unclear or a worker reports a missing dependency. This is a build inventory, not a live probe.",
+		obj(map[string]any{
+			"category": map[string]any{"type": "string", "enum": []string{"files", "image", "forensics", "binary", "crypto", "web"}},
+		}, "category"),
+		func(_ context.Context, raw json.RawMessage) (actool.Result, error) {
+			var input struct {
+				Category string `json:"category"`
+			}
+			if err := json.Unmarshal(raw, &input); err != nil || input.Category == "" {
+				return actool.Errorf("one CTF tool category is required"), nil
+			}
+			data, err := os.ReadFile(catalogPath)
+			var catalog map[string]json.RawMessage
+			if err != nil || json.Unmarshal(data, &catalog) != nil {
+				return actool.Errorf("CTF tool inventory unavailable in this environment"), nil
+			}
+			group, ok := catalog[input.Category]
+			if !ok {
+				return actool.Errorf("unknown CTF tool category"), nil
+			}
+			return jsonResult(group)
+		})
+}
 
 // challengeRecords exposes the complete task-local lineage to workers and the
 // planner. The API and this tool use the same DB validation and transaction.

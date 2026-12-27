@@ -9,9 +9,9 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { api, sseUrl } from "@/lib/api";
 import { MOCK } from "@/lib/mock/enabled";
-import type { Activity, LiveAgent, TaskNode } from "@/lib/types";
+import type { Activity, LiveAgent, PlannerRound, TaskNode } from "@/lib/types";
 import { cn } from "@/lib/utils";
-import { AgentModel, type AgentRole } from "./agent-model";
+import sphere from "./agent-sphere.module.css";
 
 const clock = new Intl.DateTimeFormat("en-US", {
   month: "short", day: "numeric", hour: "numeric", minute: "2-digit", second: "2-digit", hour12: true,
@@ -60,59 +60,57 @@ const satellitePositions = [
   { x: -178, y: 64 }, { x: 178, y: 64 },
   { x: -78, y: 144 }, { x: 78, y: 144 },
 ];
-const buildingSize = { width: 124, height: 180 };
-const groundLevel = 148;
-const buildingOrigin: NodeOrigin = [0.5, groundLevel / buildingSize.height];
+const nodeSize = { width: 124, height: 84 };
+const sphereCenterY = 24;
+const sphereOrigin: NodeOrigin = [0.5, sphereCenterY / nodeSize.height];
+type AgentRole = "main" | "planner" | "worker";
 
-type BuildingNode = Node<{
+type AgentMapNode = Node<{
   role: AgentRole;
   label: string;
   state: LiveAgent["state"] | "idle";
   intentId?: string;
   active: boolean;
   activate?: () => void;
-}, "building">;
+}, "agent">;
 
-const groundAnchors: BuildingNode["handles"] = [
-  { id: "out", type: "source", position: Position.Bottom, x: buildingSize.width / 2, y: groundLevel },
-  { id: "in", type: "target", position: Position.Bottom, x: buildingSize.width / 2, y: groundLevel },
+const sphereAnchors: AgentMapNode["handles"] = [
+  { id: "out", type: "source", position: Position.Bottom, x: nodeSize.width / 2, y: sphereCenterY },
+  { id: "in", type: "target", position: Position.Bottom, x: nodeSize.width / 2, y: sphereCenterY },
 ];
-const sphereAnchors = groundAnchors.map((anchor) => ({ ...anchor, y: 123 }));
 
-function AgentBuilding({ id, data }: NodeProps<BuildingNode>) {
+function AgentSphere({ data }: NodeProps<AgentMapNode>) {
   const { role, label, state, intentId, active, activate } = data;
-  const fixed = id === "main";
-  const statusColor = state === "idle" ? "bg-slate-500" : agentStateColor[state];
 
   return (
     <div className="relative size-full">
-      <button type="button" aria-label={`${label}, ${state}${fixed ? ", fixed position" : ""}`}
-        aria-disabled={!activate} aria-pressed={active} title={role === "planner" ? `${label} · Burj Khalifa · ${state}` : `${label} · ${state}`}
+      <button type="button" aria-label={`${label}, ${state}`}
+        aria-disabled={!activate} aria-pressed={active} title={`${label} · ${state}`}
         onClick={(event) => {
           if (event.detail === 0) {
             event.stopPropagation();
             activate?.();
           }
         }}
-        className={cn("group relative block size-full rounded-md outline-none focus-visible:ring-2 focus-visible:ring-sky-200",
-          !fixed ? "cursor-grab active:cursor-grabbing" : activate ? "cursor-pointer" : "cursor-default")}>
-        <AgentModel role={role} central={fixed} selected={active} />
-        <span aria-hidden="true" className={cn("pointer-events-none absolute size-2 -translate-x-1/2 -translate-y-1/2 rounded-full ring-1 ring-slate-900/60",
-          role === "worker" ? "left-[75px] top-[112px]" : "left-[83px] top-[140px]",
-          statusColor, state === "running" && "bg-sky-100 shadow-[0_0_9px_3px_#0ea5e9] motion-safe:animate-pulse")}>
-          {state === "running" && <span className="absolute inset-0 rounded-full bg-sky-500/80 motion-safe:animate-ping" />}
-        </span>
-        <span className="pointer-events-none absolute inset-x-0 top-[160px] flex flex-col items-center">
+        className="group relative block size-full cursor-grab rounded-md outline-none active:cursor-grabbing focus-visible:ring-2 focus-visible:ring-sky-200">
+        <span aria-hidden="true" data-agent-sphere={role}
+          className={cn("pointer-events-none absolute left-1/2 -translate-x-1/2 rounded-full",
+            role === "worker" ? "top-[14px] size-5" : "top-0 size-12",
+            sphere.sphere, sphere[role], state === "running" && sphere.running)} />
+        <span className={cn("pointer-events-none absolute inset-x-0 flex flex-col items-center",
+          role === "worker" ? "top-[41px]" : "top-[54px]")}>
           <span className={cn("max-w-full truncate rounded-md border border-border/80 bg-card/95 px-1.5 py-0.5 text-[11px] font-medium text-foreground shadow-sm",
             active && "border-sky-500/70 text-sky-800 dark:text-sky-200")}>{label}</span>
-          {intentId && <span className="rounded bg-card/90 px-1 text-[10px] text-muted-foreground">Intent #{intentId}</span>}
+          <span className="rounded bg-card/90 px-1 text-[10px] text-muted-foreground">
+            <span className="capitalize">{state}</span>{intentId && ` · Intent #${intentId}`}
+          </span>
         </span>
       </button>
     </div>
   );
 }
 
-const buildingNodeTypes = { building: AgentBuilding };
+const agentNodeTypes = { agent: AgentSphere };
 
 function AgentMap({ agents, loaded, selected, onSelect }: {
   agents: LiveAgent[];
@@ -134,16 +132,16 @@ function AgentMap({ agents, loaded, selected, onSelect }: {
   }, [selectedSatellite, pageSize]);
   const shown = satellites.slice(shownPage * pageSize, (shownPage + 1) * pageSize);
 
-  function building(id: string, role: BuildingNode["data"]["role"], initialPosition: XYPosition, agent?: LiveAgent): BuildingNode {
+  function makeNode(id: string, role: AgentMapNode["data"]["role"], initialPosition: XYPosition, agent?: LiveAgent): AgentMapNode {
     const label = agent ? labelFor(agent) : role === "main" ? "Main Agent" : "Planner";
     return {
       id,
-      type: "building",
-      ...buildingSize,
-      measured: buildingSize,
-      handles: role === "worker" ? sphereAnchors : groundAnchors,
-      position: id === "main" ? center : positions[id] ?? initialPosition,
-      draggable: id !== "main",
+      type: "agent",
+      ...nodeSize,
+      measured: nodeSize,
+      handles: sphereAnchors,
+      position: positions[id] ?? initialPosition,
+      draggable: true,
       selectable: false,
       data: {
         role,
@@ -155,12 +153,12 @@ function AgentMap({ agents, loaded, selected, onSelect }: {
       },
     };
   }
-  const buildings = [
-    building("main", "main", center, main),
-    building("plan", "planner", plannerPosition, planner),
-    ...shown.map((agent, index) => building(agent.session, agent.worker === "mainagent" ? "main" : "worker", satellitePositions[index], agent)),
+  const nodes = [
+    makeNode("main", "main", center, main),
+    ...(planner ? [makeNode("plan", "planner", plannerPosition, planner)] : []),
+    ...shown.map((agent, index) => makeNode(agent.session, agent.worker === "mainagent" ? "main" : "worker", satellitePositions[index], agent)),
   ];
-  const edges: Edge[] = buildings.slice(1).map(({ id, data }) => ({
+  const edges: Edge[] = nodes.slice(1).map(({ id, data }) => ({
     id: `main-${id}`,
     source: "main",
     sourceHandle: "out",
@@ -175,9 +173,9 @@ function AgentMap({ agents, loaded, selected, onSelect }: {
     },
   }));
 
-  const onNodesChange: OnNodesChange<BuildingNode> = React.useCallback((changes) => {
+  const onNodesChange: OnNodesChange<AgentMapNode> = React.useCallback((changes) => {
     for (const change of changes) {
-      if (change.type === "position" && change.id !== "main" && change.position) {
+      if (change.type === "position" && change.position) {
         const position = change.position;
         setPositions((previous) => ({ ...previous, [change.id]: position }));
       }
@@ -189,22 +187,22 @@ function AgentMap({ agents, loaded, selected, onSelect }: {
       <div className="flex flex-wrap items-center justify-between gap-2 border-b px-4 py-3">
         <h3 className="text-sm font-medium">Agent map</h3>
         <ul className="flex flex-wrap gap-3 text-xs">
-          {(["running", "finished", "interrupted", "idle"] as const).map((state) => (
-            <li key={state} className="flex items-center gap-1.5 capitalize text-muted-foreground">
-              <span className={cn("size-2 rounded-full", state === "idle" ? "bg-slate-500" : agentStateColor[state])} aria-hidden="true" />
-              {state}
+          {([["main", "Main Agent"], ...(planner ? [["planner", "Planner"]] : []), ["worker", "Worker"]] as Array<[AgentRole, string]>).map(([role, label]) => (
+            <li key={role} className="flex items-center gap-1.5 text-muted-foreground">
+              <span className={cn("size-2.5 rounded-full", sphere.sphere, sphere[role])} aria-hidden="true" />
+              {label}
             </li>
           ))}
         </ul>
       </div>
       <div className="relative h-[clamp(22rem,45vw,35rem)] w-full overflow-hidden">
-        <ReactFlow<BuildingNode>
+        <ReactFlow<AgentMapNode>
           key={loaded ? "loaded" : "loading"}
           className="!bg-[#f0f2f7] dark:!bg-neutral-950"
-          nodes={buildings}
+          nodes={nodes}
           edges={edges}
-          nodeTypes={buildingNodeTypes}
-          nodeOrigin={buildingOrigin}
+          nodeTypes={agentNodeTypes}
+          nodeOrigin={sphereOrigin}
           onNodesChange={onNodesChange}
           onNodeClick={(_, node) => node.data.activate?.()}
           nodeDragThreshold={4}
@@ -428,6 +426,43 @@ function ProcessCard({ run }: { run: ProcessRun }) {
   );
 }
 
+function WorkerResult({ taskId, result }: { taskId: string; result: Activity }) {
+  const [loading, setLoading] = React.useState(false);
+  const [detail, setDetail] = React.useState<string>();
+  const [error, setError] = React.useState(false);
+
+  async function showDetail() {
+    setLoading(true);
+    setError(false);
+    try {
+      const response = await api.activityDetail(result.seq, taskId);
+      setDetail(response.detail || result.summary || "No text recorded.");
+    } catch {
+      setError(true);
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  return (
+    <section className="space-y-2 rounded-lg border bg-card p-3">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <h3 className="text-sm font-medium">{result.is_error ? "Worker error" : "Worker result"}</h3>
+        <time dateTime={result.ts} className="text-xs text-muted-foreground">{displayTime(result.ts)}</time>
+      </div>
+      <p className="max-h-64 overflow-auto whitespace-pre-wrap break-words text-sm">
+        {detail ?? (result.summary || "No summary recorded.")}
+      </p>
+      {error && <p role="alert" className="text-xs text-destructive">Could not load the full result.</p>}
+      {detail === undefined && (
+        <Button size="sm" variant="outline" disabled={loading} onClick={() => void showDetail()}>
+          {loading ? "Loading…" : error ? "Retry" : "Show full result"}
+        </Button>
+      )}
+    </section>
+  );
+}
+
 function AgentDetail({ taskId, session }: { taskId: string; session: string }) {
   const [rows, setRows] = React.useState<Activity[]>([]);
   const [connected, setConnected] = React.useState(false);
@@ -490,7 +525,9 @@ function AgentDetail({ taskId, session }: { taskId: string; session: string }) {
   React.useEffect(() => {
     if (selectedRun === undefined && historyRef.current) historyRef.current.scrollTop = 0;
   }, [latestRunId, selectedRun]);
-  const recent = rows.filter((row) => row.kind === "result" || row.kind === "text").slice(-5).reverse();
+  const results = session.startsWith("intent:") ? rows.filter((row) => row.kind === "result") : [];
+  const result = results[results.length - 1];
+  const recent = rows.filter((row) => (row.kind === "result" || row.kind === "text") && row.seq !== result?.seq).slice(-5).reverse();
   return (
     <section className="min-w-0 space-y-3 rounded-lg border bg-muted/20 p-3">
       <div className="flex flex-wrap items-center justify-between gap-2">
@@ -500,6 +537,7 @@ function AgentDetail({ taskId, session }: { taskId: string; session: string }) {
           {connected ? "Connected" : loading ? "Connecting…" : "History view"}
         </span>
       </div>
+      {result && <WorkerResult key={result.seq} taskId={taskId} result={result} />}
       {error && <p className="text-sm text-destructive">{error}</p>}
       {!loading && (
         <section aria-label="Command history" className="space-y-2">
@@ -559,6 +597,7 @@ function AgentDetail({ taskId, session }: { taskId: string; session: string }) {
 
 export function LiveAgents({ taskId, intents }: { taskId: string; intents: TaskNode[] }) {
   const [agents, setAgents] = React.useState<LiveAgent[]>([]);
+  const [round, setRound] = React.useState<PlannerRound>();
   const [selected, setSelected] = React.useState("");
   const [now, setNow] = React.useState(Date.now);
   const [loaded, setLoaded] = React.useState(false);
@@ -574,6 +613,7 @@ export function LiveAgents({ taskId, intents }: { taskId: string; intents: TaskN
         const state = await api.liveAgents(taskId);
         if (active) {
           setAgents(state.agents);
+          setRound(state.round);
           setError("");
         }
       } catch {
@@ -600,6 +640,17 @@ export function LiveAgents({ taskId, intents }: { taskId: string; intents: TaskN
       </CardHeader>
       <CardContent className="space-y-3">
         {error && <p className="text-sm text-destructive">{error}</p>}
+        {round && (
+          <section aria-label="Main agent review status" className="grid gap-2 rounded-lg border bg-muted/20 p-3 text-xs sm:grid-cols-2 lg:grid-cols-5">
+            <div><div className="text-muted-foreground">Graph</div><div className="font-mono">rev {round.graph_revision || "—"}</div></div>
+            <div><div className="text-muted-foreground">Nodes / edges</div><div className="font-mono tabular-nums">{round.node_count} / {round.edge_count}</div></div>
+            <div><div className="text-muted-foreground">Input tokens (est.)</div><div className="font-mono tabular-nums">{round.input_tokens_estimated.toLocaleString("en-US")}</div></div>
+            <div><div className="text-muted-foreground">Provider usage</div><div className="font-mono tabular-nums">{round.provider_input_tokens.toLocaleString("en-US")} in · {round.provider_output_tokens.toLocaleString("en-US")} out</div></div>
+            <div><div className="text-muted-foreground">Last round</div>
+              <div className={cn("font-medium capitalize", round.error && "text-destructive")}>{round.status}{round.error ? ` · ${round.error}` : ""}</div>
+            </div>
+          </section>
+        )}
         <div className="grid items-start gap-4 lg:grid-cols-[minmax(0,1fr)_minmax(0,1.2fr)]">
           <div className="min-w-0 space-y-3">
             <AgentMap agents={agents} loaded={loaded} selected={current?.session} onSelect={setSelected} />
@@ -617,8 +668,10 @@ export function LiveAgents({ taskId, intents }: { taskId: string; intents: TaskN
               <>
                 <div className="flex flex-wrap items-start justify-between gap-2 rounded-md border px-3 py-2.5">
                   <div className="min-w-0 space-y-0.5">
-                    <h3 className="text-sm font-medium">{labelFor(current)}</h3>
-                    <p className="break-words text-xs text-muted-foreground">{taskFor(current, intents)}</p>
+                    <h3 className="text-sm font-medium">{labelFor(current)} <span className="font-normal capitalize text-muted-foreground">· {current.role ?? "worker"}</span></h3>
+                    <p className="break-words text-xs text-muted-foreground">{current.assigned_work || taskFor(current, intents)}</p>
+                    {current.last_report && <p className="line-clamp-2 break-words text-xs text-muted-foreground">Last report: {current.last_report}</p>}
+                    {current.last_error && <p role="alert" className="break-words text-xs text-destructive">Error: {current.last_error}</p>}
                   </div>
                   <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground">
                     <span className="flex items-center gap-1.5 capitalize">

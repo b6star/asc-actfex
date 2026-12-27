@@ -163,7 +163,7 @@ func runAgentKind(t *testing.T, kind string, f hookReachFixture, ctx context.Con
 // once the name answers another address it connects nowhere and asks. A fifth
 // agent kind built without the dialer fails this table once it is added to it.
 func TestWebFetchDialerWiredOnEveryAgentKind(t *testing.T) {
-	for _, kind := range []string{"worker", "planner", "mainagent", "chat"} {
+	for _, kind := range []string{"worker", "planner", "chat"} {
 		t.Run(kind, func(t *testing.T) {
 			f := newHookReachFixture(t)
 			d := testDB(t)

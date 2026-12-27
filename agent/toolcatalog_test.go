@@ -47,6 +47,28 @@ func TestBuiltinToolSeeds(t *testing.T) {
 	}
 }
 
+func TestCTFInventoryAvailableToMainReview(t *testing.T) {
+	tool := lookupCTFTools("../scripts/ctf-tools.json")
+	var bound []string
+	for _, seed := range BuiltinToolSeeds() {
+		if seed.Key == tool.Name() {
+			bound = seed.Agents
+		}
+	}
+	if len(bound) != 2 || bound[0] != "mainagent" || bound[1] != "planner" {
+		t.Fatalf("unexpected inventory bindings: %v", bound)
+	}
+	result := callGuardTool(t, tool, `{"category":"image"}`)
+	if result.IsError || !strings.Contains(result.Flatten(), "PIL.Image") || strings.Contains(result.Flatten(), "tshark") {
+		t.Fatalf("expected only the image inventory, got %s", result.Flatten())
+	}
+	for _, input := range []string{`{}`, `{"category":"all"}`, `{"category":"../files"}`} {
+		if !callGuardTool(t, tool, input).IsError {
+			t.Errorf("unexpected inventory access for %s", input)
+		}
+	}
+}
+
 // TestObjDropsBlankRequired: obj never emits a blank required name, and omits the
 // "required" key entirely when no real name is left.
 func TestObjDropsBlankRequired(t *testing.T) {

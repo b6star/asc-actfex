@@ -23,6 +23,7 @@ var ErrIntentStateConflict = errors.New("intent state changed concurrently")
 // claim expired and another worker took the intent over, or it was already
 // settled). Nothing was written; the caller must stop working on that intent.
 var ErrIntentClaimLost = errors.New("intent claim lost")
+var ErrActiveIntentDuplicate = errors.New("an equivalent intent is already open or running")
 
 // IntentClaimTTL is how long an intent claim stays valid without a heartbeat. A
 // running intent whose last_heartbeat_at is older than this (per the database
@@ -225,6 +226,11 @@ func (s *ExplorationStore) Root() (description, goal string, err error) {
 // AddNode writes a typed reasoning node with optional anchors to asset ids.
 func (s *ExplorationStore) AddNode(kind string, payload map[string]any, priority int, state, origin string, anchors []int64) (int64, error) {
 	raw, _ := json.Marshal(payload)
+	summary := DeriveNodeSummary(payload)
+	summaryStatus := "current"
+	if summary == "" {
+		summaryStatus = "missing"
+	}
 	tx, err := s.db.Begin()
 	if err != nil {
 		return 0, err
@@ -232,9 +238,9 @@ func (s *ExplorationStore) AddNode(kind string, payload map[string]any, priority
 	defer tx.Rollback()
 	var id int64
 	if err := tx.QueryRow(`
-INSERT INTO exploration_nodes(exploration_id, kind, payload, priority, state, origin)
-VALUES ($1, $2, $3, $4, $5, $6) RETURNING id`,
-		s.expID, kind, string(raw), priority, state, origin).Scan(&id); err != nil {
+INSERT INTO exploration_nodes(exploration_id, kind, payload, summary, summary_status, priority, state, origin)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING id`,
+		s.expID, kind, string(raw), summary, summaryStatus, priority, state, origin).Scan(&id); err != nil {
 		return 0, err
 	}
 	for _, a := range anchors {
@@ -251,6 +257,109 @@ func (s *ExplorationStore) AddIntent(payload map[string]any, priority int, ancho
 		origin = "planner"
 	}
 	return s.AddNode("intent", payload, priority, "open", origin, anchors)
+}
+
+// AddIntentChecked serializes the final active-intent check with insertion.
+// The advisory transaction lock is scoped to this exploration, so simultaneous
+// chat and event reviews cannot both commit the same direction.
+func (s *ExplorationStore) AddIntentChecked(payload map[string]any, priority int, anchors []int64, origin string) (int64, error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+	if _, err = tx.Exec(`SELECT pg_advisory_xact_lock($1)`, s.expID); err != nil {
+		return 0, err
+	}
+	summary, _ := payload["summary"].(string)
+	goal := ""
+	if payload["goal_id"] != nil {
+		goal = fmt.Sprint(payload["goal_id"])
+	}
+	direction, _ := payload["direction_key"].(string)
+	key := strings.ToLower(strings.Join(strings.Fields(direction), " "))
+	if key == "" {
+		key = strings.ToLower(strings.Join(strings.Fields(summary), " "))
+	}
+	summaryKey := strings.ToLower(strings.Join(strings.Fields(summary), " "))
+	want := append([]int64(nil), anchors...)
+	sort.Slice(want, func(i, j int) bool { return want[i] < want[j] })
+	rows, err := tx.Query(`SELECT n.id,n.payload,COALESCE((SELECT json_agg(a.asset_id ORDER BY a.asset_id) FROM exploration_anchors a WHERE a.node_id=n.id),'[]'::json)
+FROM exploration_nodes n WHERE n.exploration_id=$1 AND n.kind='intent' AND n.state IN ('open','running')`, s.expID)
+	if err != nil {
+		return 0, err
+	}
+	var duplicate int64
+	for rows.Next() {
+		var id int64
+		var raw, anchorRaw []byte
+		if err = rows.Scan(&id, &raw, &anchorRaw); err != nil {
+			break
+		}
+		var existing map[string]any
+		var existingAnchors []int64
+		_ = json.Unmarshal(raw, &existing)
+		_ = json.Unmarshal(anchorRaw, &existingAnchors)
+		existingKey, _ := existing["direction_key"].(string)
+		if existingKey == "" {
+			existingKey, _ = existing["summary"].(string)
+		}
+		existingKey = strings.ToLower(strings.Join(strings.Fields(existingKey), " "))
+		existingSummary, _ := existing["summary"].(string)
+		existingSummary = strings.ToLower(strings.Join(strings.Fields(existingSummary), " "))
+		existingGoal := ""
+		if existing["goal_id"] != nil {
+			existingGoal = fmt.Sprint(existing["goal_id"])
+		}
+		if (existingKey == key || existingSummary == summaryKey) && (existingGoal == goal || existingGoal == "" || goal == "") && slicesEqualInt64(existingAnchors, want) {
+			duplicate = id
+			break
+		}
+	}
+	if closeErr := rows.Close(); err == nil {
+		err = closeErr
+	}
+	if err == nil {
+		err = rows.Err()
+	}
+	if err != nil {
+		return 0, err
+	}
+	if duplicate > 0 {
+		return 0, fmt.Errorf("%w: intent #%d", ErrActiveIntentDuplicate, duplicate)
+	}
+	if origin == "" {
+		origin = "mainagent"
+	}
+	raw, _ := json.Marshal(payload)
+	derived := DeriveNodeSummary(payload)
+	status := "current"
+	if derived == "" {
+		status = "missing"
+	}
+	var id int64
+	if err = tx.QueryRow(`INSERT INTO exploration_nodes(exploration_id,kind,payload,summary,summary_status,priority,state,origin)
+VALUES ($1,'intent',$2,$3,$4,$5,'open',$6) RETURNING id`, s.expID, string(raw), derived, status, priority, origin).Scan(&id); err != nil {
+		return 0, err
+	}
+	for _, assetID := range want {
+		if _, err = tx.Exec(`INSERT INTO exploration_anchors(node_id,asset_id) VALUES ($1,$2) ON CONFLICT DO NOTHING`, id, assetID); err != nil {
+			return 0, err
+		}
+	}
+	return id, tx.Commit()
+}
+
+func slicesEqualInt64(a, b []int64) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
 }
 
 // AddGoal writes a goal node (state open).
@@ -308,7 +417,12 @@ func (s *ExplorationStore) UpdateGoalPayload(id int64, text, vulnclass string) e
 		payload["vulnclass"] = vulnclass
 	}
 	raw, _ := json.Marshal(payload)
-	res, err := s.db.Exec(`UPDATE exploration_nodes SET payload=$1 WHERE id=$2 AND exploration_id=$3 AND kind='goal'`, string(raw), id, s.expID)
+	summary := DeriveNodeSummary(payload)
+	summaryStatus := "current"
+	if summary == "" {
+		summaryStatus = "missing"
+	}
+	res, err := s.db.Exec(`UPDATE exploration_nodes SET payload=$1, summary=$2, summary_status=$3 WHERE id=$4 AND exploration_id=$5 AND kind='goal'`, string(raw), summary, summaryStatus, id, s.expID)
 	if err != nil {
 		return err
 	}
@@ -787,6 +901,21 @@ func (s *ExplorationStore) ListByKind(kind string, limit int) ([]*Node, error) {
 	}
 	rows, err := s.db.Query(`SELECT `+nodeCols+` FROM exploration_nodes
 WHERE exploration_id=$1 AND kind=$2 ORDER BY id DESC LIMIT $3`, s.expID, kind, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return scanNodes(rows)
+}
+
+// ListActiveIntents reads the current frontier for compact main-agent context.
+func (s *ExplorationStore) ListActiveIntents(limit int) ([]*Node, error) {
+	if limit <= 0 {
+		limit = 20
+	}
+	rows, err := s.db.Query(`SELECT `+nodeCols+` FROM exploration_nodes
+WHERE exploration_id=$1 AND kind='intent' AND state IN ('open','running')
+ORDER BY CASE WHEN state='running' THEN 0 ELSE 1 END, priority DESC, id LIMIT $2`, s.expID, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -1922,6 +2051,26 @@ RETURNING seq, created_at`, s.expID).Scan(&m.Seq, &m.CreatedAt)
 }
 
 // ActivityDetail lazily returns the full detail blob for one step.
+// LatestResultActivity returns the newest kind='result' activity for one intent,
+// including its full detail text.
+func (s *ExplorationStore) LatestResultActivity(nodeID int64) (*Activity, bool, error) {
+	const cols = `id, node_id, COALESCE(worker,''), COALESCE(kind,''), COALESCE(tool,''), COALESCE(tool_use_id,''), is_error, COALESCE(summary,''), COALESCE(detail,''), metadata, created_at, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, main_seg`
+	var a Activity
+	var detail string
+	err := s.db.QueryRow(`SELECT `+cols+` FROM activity
+		WHERE exploration_id=$1 AND node_id=$2 AND kind='result'
+		ORDER BY id DESC LIMIT 1`, s.expID, nodeID).Scan(&a.ID, &a.NodeID, &a.Worker, &a.Kind, &a.Tool, &a.ToolUseID, &a.IsError, &a.Summary, &detail, &a.Metadata, &a.CreatedAt,
+		&a.InputTokens, &a.OutputTokens, &a.CacheReadTokens, &a.CacheWriteTokens, &a.MainSeg)
+	if err == sql.ErrNoRows {
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, false, err
+	}
+	a.Detail = detail
+	return &a, true, nil
+}
+
 func (s *ExplorationStore) ActivityDetail(id int64) (string, error) {
 	var d sql.NullString
 	err := s.db.QueryRow(`SELECT detail FROM activity WHERE id=$1 AND exploration_id=$2`, id, s.expID).Scan(&d)

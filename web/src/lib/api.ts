@@ -68,6 +68,7 @@ import type {
   MCPTool,
   MissingSkill,
   ModelTokenStat,
+  PlannerRound,
   NotificationChannel,
   NotificationDelivery,
   NotificationFilter,
@@ -466,10 +467,15 @@ export const api = {
   // ---- workspace file manager (workDir) ----
   workspaceList: (path = "") => get<WorkspaceListing>(`/workspace/list?path=${encodeURIComponent(path)}`),
   workspaceRead: (path: string) => get<WorkspaceFile>(`/workspace/read?path=${encodeURIComponent(path)}`),
-  challengeArtifact: async (taskId: string, recordId: number, mode: "preview" | "download" | "head" = "preview"): Promise<Blob> => {
+  challengeArtifact: async (taskId: string, recordId: number, mode: "preview" | "download" | "head" = "preview", member?: number): Promise<Blob> => {
     if (MOCK) return new Blob([`(demo) Artifact #${recordId}`], { type: "text/plain" });
     const token = getToken();
-    const response = await fetch(`/api/tasks/${encodeURIComponent(taskId)}/ctf-review/${recordId}/preview${mode === "download" ? "?download=1" : mode === "head" ? "?head=1" : ""}`, {
+    const params = new URLSearchParams();
+    if (mode === "download") params.set("download", "1");
+    if (mode === "head") params.set("head", "1");
+    if (member !== undefined) params.set("member", String(member));
+    const query = params.size ? `?${params}` : "";
+    const response = await fetch(`/api/tasks/${encodeURIComponent(taskId)}/ctf-review/${recordId}/preview${query}`, {
       headers: { ...(token ? { Authorization: `Bearer ${token}` } : {}) },
     });
     if (!response.ok) throw new Error(`Could not preview artifact: ${response.status}`);
@@ -781,7 +787,7 @@ export const api = {
     }));
   },
   activityDetail: (id: number, task?: string) => get<{ detail: string }>(`/exploration/activity/${id}${tq(task)}`),
-  liveAgents: (task: string) => get<{ agents: LiveAgent[] }>(`/tasks/${encodeURIComponent(task)}/live-agents`),
+  liveAgents: (task: string) => get<{ agents: LiveAgent[]; round?: PlannerRound }>(`/tasks/${encodeURIComponent(task)}/live-agents`),
   // Reverse-paginated session history. session = "all" | "main" | "plan" | "intent:<id>".
   // before=0 → latest page; before=<id> → the older page ending before that id.
   // snapshotCursor is the TASK-level max id at query time — open the task SSE at
@@ -994,6 +1000,7 @@ export const api = {
     streaming = true, // test with the profile's real streaming mode so "streaming works, non-streaming does not" never leaks into conversations
     session_header_key = "", // non-empty = the test request also carries this custom session header (value is a one-off session id)
     user_agent = "", // non-empty = the test overrides the User-Agent header with this value
+    access_program = "", // ChatGPT OAuth Daybreak access program: ""=not sent | "daybreak_blue" | "daybreak_red" | "standard"
   ) =>
     // reply = the model's actual reply (truncated); the backend marks a profile that replies with nothing as failed
     post<{ ok: boolean; error?: string; latency_ms?: number; model?: string; reply?: string }>("/llm/test", {
@@ -1008,6 +1015,7 @@ export const api = {
       streaming,
       session_header_key,
       user_agent,
+      access_program,
     }),
   llmProfiles: () => get<{ profiles: LLMProfile[] }>("/llm/profiles").then((r) => arr(r.profiles)),
   saveLLMProfile: (p: {
@@ -1030,6 +1038,7 @@ export const api = {
     max_tokens_field?: string; // ""=max_tokens (default) | "max_completion_tokens" (openai format only)
     session_header_key?: string; // non-empty = send this HTTP header on every request, value = the current session id; "" = not sent
     user_agent?: string; // non-empty = override the User-Agent header on every request; "" = keep the default UA
+    access_program?: string; // ChatGPT OAuth Daybreak access program: ""=not sent | "daybreak_blue" | "daybreak_red" | "standard"
     retry?: LLMRetryOverride; // this profile's retry override; all zeros = follow the global retry policy
   }) => post<{ id: number }>("/llm/profiles", p),
   deleteLLMProfile: (id: string) => del<{ deleted: number }>(`/llm/profiles/${id}`),

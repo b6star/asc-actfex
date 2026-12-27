@@ -1,0 +1,44 @@
+.sphere {
+  background: radial-gradient(circle at 31% 27%, var(--highlight), var(--mid) 43%, var(--edge) 82%);
+  box-shadow: inset 0 -1px 3px rgb(0 0 0 / 24%);
+}
+
+.main {
+  --highlight: #a3aab4;
+  --mid: #454c56;
+  --edge: #1d232c;
+}
+
+.planner {
+  --highlight: #b8f3c3;
+  --mid: #39ad67;
+  --edge: #17613b;
+}
+
+.worker {
+  --highlight: #c8daff;
+  --mid: #5482e8;
+  --edge: #213a78;
+}
+
+.running {
+  box-shadow: 0 0 12px 3px var(--mid);
+  filter: brightness(1.2);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .running {
+    animation: sphere-glow 1.8s ease-in-out infinite alternate;
+  }
+}
+
+@keyframes sphere-glow {
+  from {
+    box-shadow: 0 0 3px 1px var(--mid);
+    filter: brightness(1);
+  }
+  to {
+    box-shadow: 0 0 16px 5px var(--mid);
+    filter: brightness(1.45);
+  }
+}
