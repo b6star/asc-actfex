@@ -17,12 +17,9 @@ import (
 	"github.com/Autumn-27/norma/transcript"
 )
 
-// Planner is the event-driven LLM planner (docs §4.3): each time the asset or
-// exploration graph changes (debounced), it reads the exploration route, queries
-// assets, judges whether the task goal is met, and emits 0..N exploration intents
-// into the frontier. It is the sole intent generator.
+// Planner retains the legacy review implementation. It has no independent
+// intent-creation authority; MainAgent.Review invokes it with main authority.
 type Planner struct {
-	unifiedMain       bool // compatibility runner owned by MainAgent in task runtime
 	findingRecorder   FindingRecorder
 	prov              llm.Provider
 	model             string
@@ -57,8 +54,6 @@ type Planner struct {
 func NewPlanner(prov llm.Provider, model, workDir string, tx *transcript.Store, window, maxTurns int) *Planner {
 	return &Planner{prov: prov, model: model, workDir: workDir, tx: tx, window: window, maxTurns: maxTurns, todos: map[int64]*actool.TodoStore{}}
 }
-
-func (p *Planner) SetUnifiedMain() { p.unifiedMain = true }
 
 func (p *Planner) SetCompactionWindowResolver(fn func() int) { p.windowFn = fn }
 
@@ -467,13 +462,18 @@ func plannerSystem(goal, dataDir, workDir string) string {
 // planner looks first at the actual change (which intent, its output/finding).
 // hooks (the task's target-only Guard) sees every tool call; may be nil.
 func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts *db.ExplorationStore, goal string, triggers []TriggerEvent, hooks harness.HookRunner, emit func(db.Activity)) (met bool, reason string, err error) {
+	return p.plan(ctx, taskID, as, ts, goal, triggers, hooks, emit, false)
+}
+
+// plan may create intents only when invoked through MainAgent.Review.
+func (p *Planner) plan(ctx context.Context, taskID int64, as *db.AssetStore, ts *db.ExplorationStore, goal string, triggers []TriggerEvent, hooks harness.HookRunner, emit func(db.Activity), asMain bool) (met bool, reason string, err error) {
 	// cold-digest §2.3/§7: advance this task's planner-round counter, maintain the
 	// cold_since_round stamps, and (if a threshold is hit) kick off background
 	// compaction. Synchronous part is cheap (a few queries); the LLM compaction
 	// runs in a detached goroutine so it never adds latency to this round.
 	p.compactor.OnPlannerRound(ctx, ts)
 	role := "planner"
-	if p.unifiedMain {
+	if asMain {
 		role = "mainagent"
 	}
 	tsx := NewToolSet(ts, role)
@@ -492,7 +492,7 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	// Domain tools + the basic default tool set (Read/Write/Edit/MultiEdit/LS/Glob/Grep/Bash).
 	// When the asset-coverage feature is off, drop add_task_scope/list_untested_assets (not in the prompt).
 	base := append(tsx.DropCoverageTools(tsx.PlannerTools()), actool.DefaultTools()...)
-	if p.unifiedMain {
+	if asMain {
 		base = tsx.DropCoverageTools(tsx.MainAgentTools())
 	}
 	ctx = WithRunInfo(ctx, RunInfo{TaskID: taskID, ExplorationID: explorationID(ts)})
@@ -500,7 +500,7 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	var tools []actool.CoreTool
 	var def DeferredInfo
 	var cleanup func()
-	if p.unifiedMain {
+	if asMain {
 		tools, def, cleanup = CoordinationTools(toolCtx, base)
 	} else {
 		tools, def, cleanup = AugmentTools(toolCtx, role, base)
@@ -547,11 +547,17 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 		recordPlannerFailure(ctx, ts, planTaskID, snapshot, 0, 0, err)
 		return false, "", err
 	}
-	situational := plannerSituational(triggers, storeTriggerLookup(ts), tsx.graphOverviewData(), env)
-	situational += renderPlannerGraphContext(snapshot, statuses, reports, currentPlan, env)
-	if attemptHistory := tsx.plannerChallengeAttempts(ctx); attemptHistory != "" {
-		situational += "\n\n" + env.wrap("ctf_attempts", attemptHistory)
+	var overview map[string]any
+	if !asMain {
+		overview = tsx.graphOverviewData()
 	}
+	situational := plannerSituational(triggers, storeTriggerLookup(ts), overview, env)
+	if asMain {
+		situational += renderMainReviewContext(snapshot, statuses, reports, currentPlan, env)
+	} else {
+		situational += renderPlannerGraphContext(snapshot, statuses, reports, currentPlan, env)
+	}
+	// Detailed attempt history is queried only when the review needs it.
 	// Task-level deadline / endgame mode (injected via ctx, see taskclock.go). On the
 	// endgame round, the task-timeout planner wrap-up prompt is spliced into this
 	// round's user input (along with situational) as [this round's operating
@@ -575,7 +581,7 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	taskDir := ensureRunDir(p.workDir, taskID, 0, ctfName)
 	ctx = intercept.WithReviewContext(ctx, taskDir, intercept.ReviewBackground{})
 	sysBody := plannerSystem(goal, p.workDir, taskDir) + p.lessonsBlock
-	if p.unifiedMain {
+	if asMain {
 		sysBody = mainAgentSystem(goal, p.workDir, taskDir) + "\nThis is an automatic event review. Inspect the fresh situation, review completed worker results and running work, decide whether to steer/stop work or create nonduplicate intents, and judge goal completion. Workers execute all analysis. Do not answer a user message in this round.\n" + p.lessonsBlock
 	}
 	for _, tool := range tools {
@@ -605,11 +611,11 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	if tc.DeadlineUnix > 0 {
 		settle = wrapupSettlementForTask(role, nil, clamped)
 	}
-	if p.unifiedMain {
+	if asMain {
 		settle = wrapupSettlementForMainReview(tc.DeadlineUnix > 0 && clamped)
 	}
 	decisionTools := withWebFetch(ctx, tools, p.proxyAddr, p.proxyCACert)
-	if p.unifiedMain {
+	if asMain {
 		decisionTools = tools
 	}
 	opts := agentcore.Options{
@@ -622,7 +628,7 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 		PermissionMode:  permission.ModeBypass,
 		// Web search (optional). ddgs needs no key; brave-free needs BraveKey; tavily needs TavilyKey.
 		// WebSearchProxy is a dedicated egress proxy (http/https/socks5), unrelated to the traffic-recording MITM proxy; empty = direct.
-		EnableWebSearch:       p.webSearch.Enabled && !p.unifiedMain,
+		EnableWebSearch:       p.webSearch.Enabled && !asMain,
 		WebSearchBackend:      p.webSearch.Backend,
 		BraveSearchAPIKey:     p.webSearch.BraveKey,
 		TavilySearchAPIKey:    p.webSearch.TavilyKey,
@@ -656,13 +662,13 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	if p.tx != nil { // persist raw LLM conversation; one accumulating file per task's planner
 		opts.Transcript = p.tx
 		opts.SessionID = fmt.Sprintf("exp%d-%s-review", ts.ID(), role)
-		if !p.unifiedMain {
+		if !asMain {
 			opts.SessionID = fmt.Sprintf("exp%d-planner", ts.ID())
 		}
 	}
 	// Experimental: when on, noa takes over context compression (archives persist under <workDir>/noa/<SessionID>).
 	noaSession := fmt.Sprintf("exp%d-%s-review", ts.ID(), role)
-	if !p.unifiedMain {
+	if !asMain {
 		noaSession = fmt.Sprintf("exp%d-planner", ts.ID())
 	}
 	enableNoa(&opts, p.noaEnabledFn, p.workDir, noaSession, noaWarn(noaSession))
@@ -685,11 +691,11 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 			lead = "This round is a **scheduled patrol (heartbeat)** wake-up, and there are currently **no open or running intents at all** — no worker is running and no direction is queued; exploration has stalled. You **must** produce one or more new intents this round that advance toward the goal and **don't duplicate** existing ones (producing 0 intents is not allowed); first judge from the situation below whether the goal is met, and if not, add directions immediately:"
 		}
 	}
-	if p.unifiedMain {
+	if asMain {
 		lead = "The main agent was woken by a worker, graph, hint, or scheduled review. Inspect the current task state and decide whether to steer existing work, create a genuinely new direction, prove a goal, or report a concrete blocker."
 	}
 	input := plannerRoundInput(lead, situational, renderPlannerTodos(opts.Todos.List()), goal, constraints)
-	if p.unifiedMain {
+	if asMain {
 		input = lead + situational + "\n\nAs the main agent, review worker results and decide the next useful action. Reuse or steer active work before creating a new intent. If no materially new direction exists, state the blocker rather than repeating completed work. Every new intent should include goal_id and a stable direction_key where known.\n" + renderPlannerTodos(opts.Todos.List()) + plannerGoalAnchor(goal, constraints)
 	}
 	// MaxDuration now interrupts an in-flight tool at the wall-clock deadline and

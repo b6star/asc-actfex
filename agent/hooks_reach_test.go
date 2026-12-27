@@ -182,8 +182,9 @@ func TestUnifiedMainReviewCannotExecuteBash(t *testing.T) {
 	f := newHookReachFixture(t)
 	hooks := &recordingHooks{}
 	review := NewPlanner(toolCallThenStop("Bash", f.bash), "test-model", f.workDir, nil, 0, 3)
-	review.SetUnifiedMain()
-	if _, _, err := review.Plan(f.ctx, f.expID, nil, f.ts, "probe goal", nil, hooks, nil); err != nil {
+	main := NewMainAgent(toolCallThenStop("Bash", f.bash), "test-model", f.workDir, nil, 0, 3)
+	main.SetReviewEngine(review)
+	if _, _, err := main.Review(f.ctx, f.expID, nil, f.ts, "probe goal", nil, hooks, nil); err != nil {
 		t.Fatal(err)
 	}
 	if len(hooks.calls) != 0 {

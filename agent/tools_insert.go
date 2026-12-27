@@ -724,15 +724,17 @@ func (t *ToolSet) MainAgentTools() []actool.CoreTool {
 	}
 }
 
-// AllDomainTools returns the union of all domain tools across all agent types,
-// deduped by name (mainagent order wins). Used by the server to build a registry
-// for injecting domain tools into agents (Auto, custom) that don't own a per-task
-// ToolSet. The caller provides real stores; tools are callable at taskID=0 scope.
+// AllDomainTools returns the shared domain registry, excluding task intent
+// creation. Auto/custom agents must not inherit MainAgent's dispatch authority.
 func (t *ToolSet) AllDomainTools() []actool.CoreTool {
 	seen := map[string]bool{}
 	var out []actool.CoreTool
 	all := append(append(t.MainAgentTools(), t.PlannerTools()...), t.WorkerTools()...)
 	for _, tool := range all {
+		// The shared Auto/custom registry must not grant task intent authority.
+		if tool.Name() == "add_intent" {
+			continue
+		}
 		if !seen[tool.Name()] {
 			seen[tool.Name()] = true
 			out = append(out, tool)

@@ -47,6 +47,34 @@ func TestBuiltinToolSeeds(t *testing.T) {
 	}
 }
 
+func TestOnlyMainAgentCanCreateIntent(t *testing.T) {
+	ts := NewToolSet(nil, "")
+	has := func(tools []actool.CoreTool, name string) bool {
+		for _, tool := range tools {
+			if tool.Name() == name {
+				return true
+			}
+		}
+		return false
+	}
+	if !has(ts.MainAgentTools(), "add_intent") {
+		t.Fatal("main agent lost intent creation")
+	}
+	if has(ts.PlannerTools(), "add_intent") || has(ts.WorkerTools(), "add_intent") || has(ts.AllDomainTools(), "add_intent") {
+		t.Fatal("non-main tool set can create intents")
+	}
+	for _, seed := range BuiltinToolSeeds() {
+		if seed.Key != "add_intent" {
+			continue
+		}
+		if len(seed.Agents) != 1 || seed.Agents[0] != "mainagent" {
+			t.Fatalf("add_intent catalog roles = %v, want only mainagent", seed.Agents)
+		}
+		return
+	}
+	t.Fatal("add_intent missing from tool catalog")
+}
+
 func TestCTFInventoryAvailableToMainReview(t *testing.T) {
 	tool := lookupCTFTools("../scripts/ctf-tools.json")
 	var bound []string

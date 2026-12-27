@@ -2316,14 +2316,15 @@ func (t *ToolSet) listWorkerTraces() actool.CoreTool {
 		})
 }
 
-// PlannerTools is the read + intent-generation + goal-judgement tool set.
+// PlannerTools is the legacy read and goal-judgement tool set. Intent creation
+// belongs to MainAgentTools, including automatic reviews owned by MainAgent.
 func (t *ToolSet) PlannerTools() []actool.CoreTool {
 	return []actool.CoreTool{
 		t.graphOverview(), t.listFindings(), t.listFacts(), t.nodeDetail(),
 		t.challengeRecords(), lookupCTFTools("/usr/local/share/actfex/ctf-tools.json"),
 		// cold-digest §6.1: restore folded cold nodes (digest body → members → detail).
 		t.expandDigest(),
-		t.getWorkerOutput(), t.getWorkerTrace(), t.searchAllWorkerTraces(), t.listGoals(), t.addIntent(), t.proveGoal(), t.goalMet(),
+		t.getWorkerOutput(), t.getWorkerTrace(), t.searchAllWorkerTraces(), t.listGoals(), t.proveGoal(), t.goalMet(),
 		t.killWorkTool(), t.steerWorkTool(),
 		// report_finding: if the planner itself has confirmed a finding during
 		// situational assessment, it can register it directly (same tool as the worker's).

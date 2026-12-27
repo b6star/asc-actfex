@@ -10,6 +10,67 @@ import (
 	"github.com/Autumn-27/artex/db"
 )
 
+// renderMainReviewContext keeps automatic reviews small. Complete records remain
+// available through graph and node lookup tools when a decision needs them.
+func renderMainReviewContext(snapshot *db.GraphSnapshot, statuses []db.WorkerStatus, reports []db.WorkerReport, current *db.PlannerPlan, env dataEnvelope) string {
+	var b strings.Builder
+	if snapshot != nil {
+		nodes := make([]db.GraphNode, 0, 20)
+		for _, n := range snapshot.Nodes {
+			state := ""
+			if n.State != nil {
+				state = *n.State
+			}
+			if n.Kind == "goal" || (n.Kind == "intent" && (state == "open" || state == "running")) {
+				n.Summary = shortReviewText(n.Summary, 180)
+				nodes = append(nodes, n)
+			}
+		}
+		// A small recent sample signals relevant changes without transferring the graph.
+		for i := len(snapshot.Nodes) - 1; i >= 0 && len(nodes) < 32; i-- {
+			n := snapshot.Nodes[i]
+			if n.Kind != "fact" && n.Kind != "flag_candidate" && n.Kind != "evidence" {
+				continue
+			}
+			n.Summary = shortReviewText(n.Summary, 180)
+			nodes = append(nodes, n)
+		}
+		brief, _ := json.Marshal(map[string]any{"revision": snapshot.Revision, "totals": snapshot.Totals, "key_nodes": nodes})
+		b.WriteString("\n\n[Task graph summary; inspect graph_overview/node_detail for more]:\n")
+		b.WriteString(env.wrap("graph", string(brief)))
+	}
+	active := make([]db.WorkerStatus, 0, len(statuses))
+	for _, s := range statuses {
+		if s.State == "running" || s.State == "queued" {
+			active = append(active, s)
+		}
+	}
+	statusJSON, _ := json.Marshal(active)
+	b.WriteString("\n\n[Active workers]:\n")
+	b.WriteString(env.wrap("worker_statuses", string(statusJSON)))
+	briefReports := make([]map[string]any, 0, len(reports))
+	for _, r := range reports {
+		briefReports = append(briefReports, map[string]any{"id": r.ID, "intent_id": r.IntentID, "state": r.ReportState, "observations": shortReviewText(r.Observations, 500), "interpretation": shortReviewText(r.Interpretation, 250), "unconfirmed": shortReviewText(r.Unconfirmed, 250), "evidence_ids": r.EvidenceIDs})
+	}
+	reportJSON, _ := json.Marshal(briefReports)
+	b.WriteString("\n\n[New worker reports; full output via get_worker_output/get_worker_trace]:\n")
+	b.WriteString(env.wrap("worker_reports", string(reportJSON)))
+	if current != nil {
+		planJSON, _ := json.Marshal(map[string]any{"revision": current.Revision, "decision": shortReviewText(current.Decision, 500), "unresolved": current.Unresolved, "hold_reasons": current.HoldReasons})
+		b.WriteString("\n\n[Previous decision]:\n")
+		b.WriteString(env.wrap("current_plan", string(planJSON)))
+	}
+	return b.String()
+}
+
+func shortReviewText(s string, max int) string {
+	r := []rune(strings.Join(strings.Fields(s), " "))
+	if len(r) <= max {
+		return string(r)
+	}
+	return string(r[:max]) + "…"
+}
+
 // renderPlannerGraphContext adds the dedicated full read model, every worker's
 // status and all unreviewed structured reports. The graph is intentionally not
 // capped, filtered by recency or folded; source-qualified IDs and stable order

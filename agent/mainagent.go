@@ -73,7 +73,7 @@ func (m *MainAgent) Review(ctx context.Context, taskID int64, as *db.AssetStore,
 	if m.review == nil {
 		return false, "", fmt.Errorf("main agent review engine unavailable")
 	}
-	return m.review.Plan(ctx, taskID, as, ts, goal, triggers, hooks, emit)
+	return m.review.plan(ctx, taskID, as, ts, goal, triggers, hooks, emit, true)
 }
 
 func (m *MainAgent) SetCompactionWindowResolver(fn func() int) { m.windowFn = fn }
