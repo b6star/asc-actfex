@@ -42,6 +42,12 @@ type Config struct {
 	// KeepRecent is the number of recent messages AutoCompact always preserves as
 	// the un-summarized tail (default 8). MicroCompact uses its own microKeepRecent.
 	KeepRecent int
+	// MicroCompactBatchSize delays MicroCompact clearing until at least this many
+	// stale compactable tool results (beyond microKeepRecent) accumulate in the
+	// active view. 0 or 1 preserves immediate clearing. When AutoCompact is about
+	// to run (at threshold or predictively), any pending stale results are cleared
+	// first even if fewer than MicroCompactBatchSize have accumulated.
+	MicroCompactBatchSize int
 }
 
 func (c *Config) defaults() {
@@ -178,15 +184,21 @@ func (c *Compactor) Pre(ctx context.Context, msgs []llm.Message, lastInputTokens
 	if tok <= c.microThreshold() {
 		return msgs
 	}
-	// MicroCompact: clear old COMPACTABLE tool results (non-destructive). Only
-	// re-estimate when it actually changed the array; otherwise the gate count
-	// (which prefers the accurate last-response size) still holds.
-	if out, changed := c.microCompact(msgs); changed {
+	// MicroCompact: clear old COMPACTABLE tool results (non-destructive). When
+	// MicroCompactBatchSize > 1, stale results are cleared in batches unless
+	// AutoCompact is about to run, in which case pending stale results are
+	// flushed first so summarization sees cleared bodies (and may be skipped if
+	// clearing brings tokens back below the threshold). Only re-estimate when it
+	// actually changed the array; otherwise the gate count (which prefers the
+	// accurate last-response size) still holds.
+	needAuto := tok >= c.autoThreshold() || c.predictiveOver(tok)
+	if out, changed := c.microCompactWithForce(msgs, needAuto); changed {
 		msgs = out
 		tok = c.count(msgs, 0)
+		needAuto = tok >= c.autoThreshold() || c.predictiveOver(tok)
 	}
 	// AutoCompact: at the threshold, or predictively if the next turn would overflow.
-	if tok >= c.autoThreshold() || c.predictiveOver(tok) {
+	if needAuto {
 		if out, ok := c.autoCompact(ctx, msgs, tok, "auto"); ok {
 			msgs = out
 		}
@@ -247,9 +259,16 @@ func lastNNonMarkerStart(msgs []llm.Message, keep int) int {
 // recent microKeepRecent, returning the (possibly new) message slice and whether
 // anything changed. It is non-destructive: a cleared result can be re-read.
 func (c *Compactor) microCompact(msgs []llm.Message) ([]llm.Message, bool) {
+	return c.microCompactWithForce(msgs, false)
+}
+
+func (c *Compactor) microCompactWithForce(msgs []llm.Message, force bool) ([]llm.Message, bool) {
+	// Scope scanning and clearing to the active view after the last boundary so
+	// archived pre-boundary messages do not inflate batch counts.
+	start := llm.LastBoundaryIndex(msgs) + 1
 	// Collect compactable tool_use ids in encounter order.
 	var ids []string
-	for _, m := range msgs {
+	for _, m := range msgs[start:] {
 		for _, b := range m.Content {
 			if b.Type == llm.BlockToolUse && compactableTools[b.Name] {
 				ids = append(ids, b.ID)
@@ -263,9 +282,22 @@ func (c *Compactor) microCompact(msgs []llm.Message) ([]llm.Message, bool) {
 	for _, id := range ids[:len(ids)-microKeepRecent] {
 		clearSet[id] = true
 	}
+	if !force && c.cfg.MicroCompactBatchSize > 1 {
+		pending := 0
+		for _, m := range msgs[start:] {
+			for _, b := range m.Content {
+				if b.Type == llm.BlockToolResult && clearSet[b.ToolUseID] && !isCleared(b.Content) {
+					pending++
+				}
+			}
+		}
+		if pending < c.cfg.MicroCompactBatchSize {
+			return msgs, false
+		}
+	}
 	changed := false
 	out := append([]llm.Message(nil), msgs...)
-	for i := range out {
+	for i := start; i < len(out); i++ {
 		var nc []llm.ContentBlock
 		for j, b := range out[i].Content {
 			if b.Type == llm.BlockToolResult && clearSet[b.ToolUseID] && !isCleared(b.Content) {

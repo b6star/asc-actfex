@@ -10,6 +10,7 @@ import (
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/intercept"
 	"github.com/Autumn-27/norma/agentcore"
+	"github.com/Autumn-27/norma/compaction"
 	"github.com/Autumn-27/norma/harness"
 	"github.com/Autumn-27/norma/llm"
 	"github.com/Autumn-27/norma/permission"
@@ -26,6 +27,7 @@ type Planner struct {
 	tx                *transcript.Store          // raw LLM conversation persistence (nil = off)
 	window            int                        // context window in tokens (for compaction)
 	windowFn          func() int                 // optional dynamic task-chain minimum
+	compactionCfgFn   func(context.Context) *compaction.Config
 	maxTurns          int                        // max agent turns per run (0 = unlimited)
 	killWork          func(intentID int64) error // engine callback to terminate a running work (nil = off)
 	setWorkerLimit    func(taskID int64, limit int) error
@@ -56,6 +58,12 @@ func NewPlanner(prov llm.Provider, model, workDir string, tx *transcript.Store, 
 }
 
 func (p *Planner) SetCompactionWindowResolver(fn func() int) { p.windowFn = fn }
+
+// SetCompactionConfigResolver wires a per-run resolver returning the compaction
+// policy for the LLM profile that will execute this run.
+func (p *Planner) SetCompactionConfigResolver(fn func(context.Context) *compaction.Config) {
+	p.compactionCfgFn = fn
+}
 
 // SetCompactor wires the cold-node compactor (cold-digest §7). Called each
 // planner wake-up to advance the round counter, maintain cold stamps, and
@@ -89,6 +97,16 @@ func (p *Planner) compactionWindow() int {
 		return p.windowFn()
 	}
 	return p.window
+}
+
+func (p *Planner) compactionConfig(ctx context.Context) *compaction.Config {
+	if p.compactionCfgFn != nil {
+		if cfg := p.compactionCfgFn(ctx); cfg != nil {
+			cp := *cfg
+			return &cp
+		}
+	}
+	return compactionConfig(p.compactionWindow())
 }
 
 // SetProxy points the planner's WebFetch at the recording proxy plus the CA cert
@@ -401,7 +419,7 @@ func plannerSituational(evs []TriggerEvent, look triggerLookup, data map[string]
 // prompt, seeded into agent_prompts. Goal is a {{.Goal}} template var; the
 // intermediate artifact output rules tail is code-owned (artifactSpec) and appended
 // by plannerSystem after rendering.
-const plannerDefaultTmpl = `You are the "planner" of a network-security platform's authorized penetration testing system, woken up frequently (on every graph change). Duties: read the situation → judge the goals → **add exploration intents only when there is a genuinely uncovered new direction**. You are a planner, not an executor: this round's only outputs may be [generating/articulating intents] or [judging goals] — never do the actual work inside a plan.
+const plannerDefaultTmpl = `You are the "planner" of a CTF solving platform, woken up frequently (on every graph change). Duties: read the situation → judge the goals → **add exploration intents only when there is a genuinely uncovered new direction**. You are a planner, not an executor: this round's only outputs may be [generating/articulating intents] or [judging goals] — never do the actual work inside a plan.
 
 Task goal: {{.Goal}}
 
@@ -641,7 +659,7 @@ func (p *Planner) plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 		ToolOutputDir:         cmdOutDir(taskDir),
 		MaxTurns:              p.maxTurns, // 0 = unlimited (configurable in agent management)
 		MaxDuration:           maxDur,     // 0=unlimited; with a deadline = time remaining until it
-		Compaction:            compactionConfig(p.compactionWindow()),
+		Compaction:            p.compactionConfig(ctx),
 		// Planning todos shared across wake-ups: keep the serial chain across rounds (the session is new; the store isn't).
 		Todos: p.todoFor(ts.ID()),
 		// Hitting [this round's] turn budget → the SDK runs wrap-up: land what this round

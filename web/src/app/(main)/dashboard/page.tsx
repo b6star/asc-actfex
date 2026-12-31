@@ -69,6 +69,11 @@ function fmtTokens(n: number): string {
   return String(n);
 }
 
+function localDay(value: string | Date): string {
+  const date = typeof value === "string" ? new Date(value) : value;
+  return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
+}
+
 const ASSET_TYPE_LABELS: Record<string, string> = {
   root_domain: "Root domain",
   ip: "IP",
@@ -329,18 +334,13 @@ export default function DashboardPage() {
   const defaultProfileId = activeProfile ? Number(activeProfile.id) : null;
 
   // Data source toggle: old = activity (task.tokens + conversations), new = the llm_usage metering ledger.
-  const [tokenVersion, setTokenVersion] = React.useState<"old" | "new">("old");
+  const [tokenVersion, setTokenVersion] = React.useState<"old" | "new">("new");
   // selected profile tab: "all" = all; number = specific profile id
   const [tokenTab, setTokenTab] = React.useState<number | null | "all">("all");
   // day range for the daily bar chart
   const [tokenDays, setTokenDays] = React.useState<7 | 30 | 90 | 180 | 365>(30);
 
-  // profile name → id, mapping llm_usage profile_name to the existing profile tabs.
-  const profileIdByName = React.useMemo(() => {
-    const m = new Map<string, number>();
-    for (const p of llmProfiles) m.set(p.name, Number(p.id));
-    return m;
-  }, [llmProfiles]);
+  const knownProfileIDs = React.useMemo(() => new Set(llmProfiles.map((p) => Number(p.id))), [llmProfiles]);
 
   type Bucket = { input: number; output: number; cacheRead: number; cacheWrite: number; taskCount: number };
 
@@ -384,8 +384,8 @@ export default function DashboardPage() {
   const tokenByProfileNew = React.useMemo<Map<number | null, Bucket>>(() => {
     const m = new Map<number | null, Bucket>();
     for (const p of usageStats?.by_profile ?? []) {
-      // No matching profile (renamed/deleted/empty name) → falls into the default bucket, still counted in "All".
-      const key = profileIdByName.get(p.profile_name) ?? defaultProfileId;
+      // An old/deleted/renamed profile cannot be attributed to the current default.
+      const key = p.profile_id && knownProfileIDs.has(p.profile_id) ? p.profile_id : null;
       const prev = m.get(key) ?? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, taskCount: 0 };
       m.set(key, {
         input: prev.input + p.input_tokens,
@@ -396,7 +396,7 @@ export default function DashboardPage() {
       });
     }
     return m;
-  }, [usageStats, profileIdByName, defaultProfileId]);
+  }, [usageStats, knownProfileIDs]);
 
   const tokenByProfile = tokenVersion === "new" ? tokenByProfileNew : tokenByProfileOld;
 
@@ -426,7 +426,7 @@ export default function DashboardPage() {
   const dailyTokenDataOld = React.useMemo(() => {
     const now = new Date();
     now.setDate(now.getDate() - tokenDays);
-    const cutoff = now.toISOString().slice(0, 10);
+    const cutoff = localDay(now);
     const m = new Map<string, { input: number; output: number; cacheRead: number }>();
     const fold = (date: string, inp: number, out: number, cr: number) => {
       if (date < cutoff) return;
@@ -436,7 +436,7 @@ export default function DashboardPage() {
     for (const t of tasks) {
       if (tokenTab !== "all" && (t.llm_profile_id ?? defaultProfileId) !== tokenTab) continue;
       fold(
-        t.created_at.slice(0, 10),
+        localDay(t.created_at),
         t.tokens?.input_tokens ?? 0,
         t.tokens?.output_tokens ?? 0,
         t.tokens?.cache_read_tokens ?? 0,
@@ -444,7 +444,7 @@ export default function DashboardPage() {
     }
     for (const c of convTokens) {
       if (tokenTab !== "all" && (c.llm_profile_id ?? defaultProfileId) !== tokenTab) continue;
-      fold(c.created_at.slice(0, 10), c.input_tokens, c.output_tokens, c.cache_read_tokens);
+      fold(localDay(c.created_at), c.input_tokens, c.output_tokens, c.cache_read_tokens);
     }
     return [...m.entries()].sort(([a], [b]) => a.localeCompare(b)).map(([date, v]) => ({ date: date.slice(5), ...v }));
   }, [tasks, convTokens, tokenDays, tokenTab, defaultProfileId]);
@@ -453,11 +453,12 @@ export default function DashboardPage() {
   const dailyTokenDataNew = React.useMemo(() => {
     const now = new Date();
     now.setDate(now.getDate() - tokenDays);
-    const cutoff = now.toISOString().slice(0, 10);
+    const cutoff = localDay(now);
     const m = new Map<string, { input: number; output: number; cacheRead: number }>();
     for (const d of usageStats?.daily ?? []) {
       if (d.date < cutoff) continue;
-      if (tokenTab !== "all" && (profileIdByName.get(d.profile_name) ?? defaultProfileId) !== tokenTab) continue;
+      const profileID = d.profile_id && knownProfileIDs.has(d.profile_id) ? d.profile_id : null;
+      if (tokenTab !== "all" && profileID !== tokenTab) continue;
       const prev = m.get(d.date) ?? { input: 0, output: 0, cacheRead: 0 };
       m.set(d.date, {
         input: prev.input + d.input_tokens,
@@ -466,7 +467,7 @@ export default function DashboardPage() {
       });
     }
     return [...m.entries()].sort(([a], [b]) => a.localeCompare(b)).map(([date, v]) => ({ date: date.slice(5), ...v }));
-  }, [usageStats, tokenDays, tokenTab, profileIdByName, defaultProfileId]);
+  }, [usageStats, tokenDays, tokenTab, knownProfileIDs]);
 
   const dailyTokenData = tokenVersion === "new" ? dailyTokenDataNew : dailyTokenDataOld;
 
@@ -672,6 +673,11 @@ export default function DashboardPage() {
                 </button>
               );
             })}
+            {tokenVersion === "new" && tokenByProfile.has(null) && (
+              <button type="button" onClick={() => setTokenTab(null)} title="Usage recorded under a profile name that no longer matches a current profile" className={cn("rounded-md px-2.5 py-1 text-[10px] font-medium transition-colors", tokenTab === null ? "bg-foreground text-background" : "bg-muted/30 text-muted-foreground hover:text-foreground")}>
+                Unknown profile
+              </button>
+            )}
           </div>
         </div>
 

@@ -13,6 +13,8 @@ import (
 // only the dimensions needed to slice token spend (model / profile / task / agent),
 // never any prompt or response content.
 type LLMUsage struct {
+	ProfileID     int64  `json:"profile_id"`
+	AccountID     string `json:"account_id"`
 	TaskID        string `json:"task_id"`        // task registry id (matches llm_records.task_id)
 	ExplorationID int64  `json:"exploration_id"` // exploration id parsed from the session (0 = unknown/non-task)
 	Worker        string `json:"worker"`         // agent lane: worker / planner / mainagent / goals
@@ -35,6 +37,8 @@ CREATE TABLE IF NOT EXISTS llm_usage (
     worker         TEXT,
     model          TEXT,
     profile_name   TEXT,
+    profile_id     BIGINT,
+    account_id     TEXT,
     latency_ms     INTEGER,
     input_tokens   INTEGER NOT NULL DEFAULT 0,
     output_tokens  INTEGER NOT NULL DEFAULT 0,
@@ -45,6 +49,8 @@ CREATE TABLE IF NOT EXISTS llm_usage (
 CREATE INDEX IF NOT EXISTS idx_llm_usage_task  ON llm_usage(task_id);
 CREATE INDEX IF NOT EXISTS idx_llm_usage_model ON llm_usage(task_id, model);
 CREATE INDEX IF NOT EXISTS idx_llm_usage_exp   ON llm_usage(exploration_id);
+ALTER TABLE llm_usage ADD COLUMN IF NOT EXISTS profile_id BIGINT;
+ALTER TABLE llm_usage ADD COLUMN IF NOT EXISTS account_id TEXT;
 `
 
 // EnsureLLMUsageTable creates the llm_usage metering table if it does not exist.
@@ -71,10 +77,10 @@ func (d *DB) InsertLLMUsage(u *LLMUsage) error {
 		expID = u.ExplorationID
 	}
 	_, err := d.Exec(`
-INSERT INTO llm_usage(task_id, exploration_id, worker, model, profile_name, latency_ms, input_tokens, output_tokens, cache_read, cache_write, status)
-VALUES (NULLIF($1,''),$2,NULLIF($3,''),NULLIF($4,''),NULLIF($5,''),$6,$7,$8,$9,$10,$11)`,
+INSERT INTO llm_usage(task_id, exploration_id, worker, model, profile_name, latency_ms, input_tokens, output_tokens, cache_read, cache_write, status, profile_id, account_id)
+VALUES (NULLIF($1,''),$2,NULLIF($3,''),NULLIF($4,''),NULLIF($5,''),$6,$7,$8,$9,$10,$11,NULLIF($12,0),NULLIF($13,''))`,
 		u.TaskID, expID, u.Worker, u.Model, u.ProfileName,
-		u.LatencyMs, u.InputTokens, u.OutputTokens, u.CacheRead, u.CacheWrite, u.Status)
+		u.LatencyMs, u.InputTokens, u.OutputTokens, u.CacheRead, u.CacheWrite, u.Status, u.ProfileID, u.AccountID)
 	return err
 }
 
@@ -110,6 +116,8 @@ ORDER BY SUM(input_tokens) + SUM(output_tokens) DESC, model`, taskID)
 // ProfileUsage aggregates the whole ledger's token spend for one LLM profile
 // (global, all tasks). Powers the dashboard's per-profile token card (new source).
 type ProfileUsage struct {
+	ProfileID        int64  `json:"profile_id"`
+	AccountID        string `json:"account_id"`
 	ProfileName      string `json:"profile_name"`
 	Calls            int    `json:"calls"`
 	Tasks            int    `json:"tasks"`
@@ -125,12 +133,12 @@ type ProfileUsage struct {
 // first. profile_name may be empty for calls made on env/non-persisted configs.
 func (d *DB) UsageByProfile() ([]ProfileUsage, error) {
 	rows, err := d.Query(`
-SELECT COALESCE(profile_name,'') AS profile_name, COUNT(*) AS calls,
+SELECT COALESCE(profile_id,0), COALESCE(account_id,''), COALESCE(profile_name,'') AS profile_name, COUNT(*) AS calls,
        COUNT(DISTINCT task_id) AS tasks,
        COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0),
        COALESCE(SUM(cache_read),0), COALESCE(SUM(cache_write),0)
 FROM llm_usage
-GROUP BY profile_name
+GROUP BY profile_id, account_id, profile_name
 ORDER BY SUM(input_tokens) + SUM(output_tokens) DESC`)
 	if err != nil {
 		return nil, err
@@ -139,7 +147,7 @@ ORDER BY SUM(input_tokens) + SUM(output_tokens) DESC`)
 	out := []ProfileUsage{}
 	for rows.Next() {
 		var p ProfileUsage
-		if err := rows.Scan(&p.ProfileName, &p.Calls, &p.Tasks,
+		if err := rows.Scan(&p.ProfileID, &p.AccountID, &p.ProfileName, &p.Calls, &p.Tasks,
 			&p.InputTokens, &p.OutputTokens, &p.CacheReadTokens, &p.CacheWriteTokens); err != nil {
 			return nil, err
 		}
@@ -154,11 +162,11 @@ ORDER BY SUM(input_tokens) + SUM(output_tokens) DESC`)
 	}
 	byName := make(map[string]ProfileUsage, len(out))
 	for _, current := range out {
-		byName[current.ProfileName] = current
+		byName[strconv.FormatInt(current.ProfileID, 10)+"\x00"+current.AccountID+"\x00"+current.ProfileName] = current
 	}
 	for _, aggregate := range archived {
 		for _, cold := range aggregate.TokenProfiles {
-			current := byName[cold.ProfileName]
+			current := byName["0\x00\x00"+cold.ProfileName]
 			current.ProfileName = cold.ProfileName
 			current.Calls += cold.Calls
 			current.Tasks += cold.Tasks
@@ -166,7 +174,7 @@ ORDER BY SUM(input_tokens) + SUM(output_tokens) DESC`)
 			current.OutputTokens += cold.OutputTokens
 			current.CacheReadTokens += cold.CacheReadTokens
 			current.CacheWriteTokens += cold.CacheWriteTokens
-			byName[cold.ProfileName] = current
+			byName["0\x00\x00"+cold.ProfileName] = current
 		}
 	}
 	out = out[:0]
@@ -191,6 +199,8 @@ ORDER BY SUM(input_tokens) + SUM(output_tokens) DESC`)
 // chart. Unlike the activity-based chart, ts is the real call time, so this is
 // actual per-day consumption rather than tokens bucketed by task creation date.
 type ProfileDayUsage struct {
+	ProfileID       int64  `json:"profile_id"`
+	AccountID       string `json:"account_id"`
 	ProfileName     string `json:"profile_name"`
 	Date            string `json:"date"` // YYYY-MM-DD (UTC)
 	InputTokens     int    `json:"input_tokens"`
@@ -200,18 +210,22 @@ type ProfileDayUsage struct {
 
 // UsageDaily returns per-(profile, day) token buckets for the past `days` days
 // (default 365 when days<=0), so the dashboard can slice by profile + range.
-func (d *DB) UsageDaily(days int) ([]ProfileDayUsage, error) {
+func (d *DB) UsageDaily(days int, timezone ...string) ([]ProfileDayUsage, error) {
 	if days <= 0 {
 		days = 365
 	}
+	zone := "UTC"
+	if len(timezone) > 0 && timezone[0] != "" {
+		zone = timezone[0]
+	}
 	rows, err := d.Query(`
-SELECT COALESCE(profile_name,'') AS profile_name,
-       to_char(ts AT TIME ZONE 'UTC', 'YYYY-MM-DD') AS day,
+SELECT COALESCE(profile_id,0), COALESCE(account_id,''), COALESCE(profile_name,'') AS profile_name,
+       to_char(ts AT TIME ZONE $2, 'YYYY-MM-DD') AS day,
        COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0), COALESCE(SUM(cache_read),0)
 FROM llm_usage
 WHERE ts >= now() - ($1 * interval '1 day')
-GROUP BY profile_name, day
-ORDER BY day`, days)
+GROUP BY profile_id, account_id, profile_name, day
+ORDER BY day`, days, zone)
 	if err != nil {
 		return nil, err
 	}
@@ -219,7 +233,7 @@ ORDER BY day`, days)
 	out := []ProfileDayUsage{}
 	for rows.Next() {
 		var p ProfileDayUsage
-		if err := rows.Scan(&p.ProfileName, &p.Date, &p.InputTokens, &p.OutputTokens, &p.CacheReadTokens); err != nil {
+		if err := rows.Scan(&p.ProfileID, &p.AccountID, &p.ProfileName, &p.Date, &p.InputTokens, &p.OutputTokens, &p.CacheReadTokens); err != nil {
 			return nil, err
 		}
 		out = append(out, p)
@@ -231,17 +245,21 @@ ORDER BY day`, days)
 	if err != nil {
 		return nil, err
 	}
-	cutoff := time.Now().UTC().AddDate(0, 0, -days).Format("2006-01-02")
+	loc, err := time.LoadLocation(zone)
+	if err != nil {
+		return nil, err
+	}
+	cutoff := time.Now().In(loc).AddDate(0, 0, -days).Format("2006-01-02")
 	byKey := make(map[string]ProfileDayUsage, len(out))
 	for _, current := range out {
-		byKey[current.ProfileName+"\x00"+current.Date] = current
+		byKey[strconv.FormatInt(current.ProfileID, 10)+"\x00"+current.AccountID+"\x00"+current.ProfileName+"\x00"+current.Date] = current
 	}
 	for _, aggregate := range archived {
 		for _, cold := range aggregate.TokenDaily {
 			if cold.Date < cutoff {
 				continue
 			}
-			key := cold.ProfileName + "\x00" + cold.Date
+			key := "0\x00\x00" + cold.ProfileName + "\x00" + cold.Date
 			current := byKey[key]
 			current.ProfileName = cold.ProfileName
 			current.Date = cold.Date

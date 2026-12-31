@@ -276,7 +276,7 @@ func (s *Server) reconcileConcurrency() {
 			}
 			mode := s.resumeAdmissionMode(task)
 			s.engine.Pause(task.ID, agent.Causef("llm_unavailable_queued", "LLM unavailable, task moved to the wait queue",
-				"the task currently cannot resolve a runnable Planner/Worker LLM and has released its concurrency slot; it continues in queue order once the configuration recovers"))
+				"the task currently cannot resolve a runnable main agent/Worker LLM and has released its concurrency slot; it continues in queue order once the configuration recovers"))
 			if err := s.m.EnqueueTask(task.ID, mode); err != nil {
 				s.engine.Resume(task)
 				log.Printf("[concurrency] task %s failed to enqueue due to LLM unavailability: %v", task.ID, err)

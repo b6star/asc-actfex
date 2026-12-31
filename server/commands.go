@@ -4,6 +4,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/Autumn-27/artex/db"
 )
@@ -62,8 +63,13 @@ func (s *Server) pgListLLMRecords(w http.ResponseWriter, r *http.Request) {
 	model := q.Get("model")
 	session := q.Get("session")
 	task := q.Get("task")
+	conversation := q.Get("conversation")
+	if conversation != "" && (!validLLMConversation(conversation) || task != "") {
+		writeErr(w, 400, "invalid conversation filter")
+		return
+	}
 
-	records, total, err := s.m.PG().ListLLMRecords(model, session, task, page, size)
+	records, total, err := s.m.PG().ListLLMRecords(model, session, task, conversation, page, size)
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return
@@ -110,7 +116,14 @@ func (s *Server) pgUsageStats(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err.Error())
 		return
 	}
-	daily, err := pg.UsageDaily(days)
+	zone := r.URL.Query().Get("timezone")
+	if zone != "" {
+		if _, tzErr := time.LoadLocation(zone); tzErr != nil {
+			writeErr(w, 400, "Invalid timezone")
+			return
+		}
+	}
+	daily, err := pg.UsageDaily(days, zone)
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return
@@ -129,15 +142,43 @@ func (s *Server) pgLLMTasks(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"tasks": tasks})
 }
 
+func (s *Server) pgLLMConversations(w http.ResponseWriter, r *http.Request) {
+	conversations, err := s.m.PG().LLMConversations()
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	writeJSON(w, 200, map[string]any{"conversations": conversations})
+}
+
+func validLLMConversation(session string) bool {
+	if !strings.HasPrefix(session, "conv-") {
+		return false
+	}
+	id, err := strconv.ParseInt(strings.TrimPrefix(session, "conv-"), 10, 64)
+	return err == nil && id > 0 && session == "conv-"+strconv.FormatInt(id, 10)
+}
+
 // pgDeleteLLMRecords removes all LLM records for one exact task_id (the same
 // match the task picker uses). Empty task → 400. Returns rows deleted.
 func (s *Server) pgDeleteLLMRecords(w http.ResponseWriter, r *http.Request) {
 	task := strings.TrimSpace(r.URL.Query().Get("task"))
-	if task == "" {
-		writeErr(w, 400, "missing task")
+	conversation := strings.TrimSpace(r.URL.Query().Get("conversation"))
+	if (task == "") == (conversation == "") {
+		writeErr(w, 400, "select exactly one task or conversation")
 		return
 	}
-	n, err := s.m.PG().DeleteLLMRecords(task)
+	if conversation != "" && !validLLMConversation(conversation) {
+		writeErr(w, 400, "invalid conversation")
+		return
+	}
+	var n int64
+	var err error
+	if task != "" {
+		n, err = s.m.PG().DeleteLLMRecords(task)
+	} else {
+		n, err = s.m.PG().DeleteLLMConversationRecords(conversation)
+	}
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return

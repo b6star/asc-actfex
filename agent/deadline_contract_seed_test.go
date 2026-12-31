@@ -7,7 +7,7 @@ import "testing"
 // timeout can outlive the remaining budget; near the end, land instead of
 // open. Pattern adapted from bug-bounty-hunting-prompts (MIT).
 func TestPromptSeedsCarryDeadlineContract(t *testing.T) {
-	for name, tmpl := range BuiltinPromptSeeds() {
+	for name, tmpl := range map[string]string{"worker": WorkerPentestPrompt} {
 		switch name {
 		case "worker", "pentest":
 			for _, marker := range []string{

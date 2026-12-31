@@ -109,7 +109,7 @@ func renderPlannerGraphContext(snapshot *db.GraphSnapshot, statuses []db.WorkerS
 			"hold_reasons":      current.HoldReasons,
 			"created_at":        current.CreatedAt,
 		})
-		b.WriteString("\n\n[Current persisted plan and decisions from the last successful planner round (history is preserved per task)]:\n")
+		b.WriteString("\n\n[Current persisted plan and decisions from the last successful main agent review (history is preserved per task)]:\n")
 		b.WriteString(env.wrap("current_plan", string(planJSON)))
 	}
 	return b.String()

@@ -10,6 +10,7 @@ import { http } from "@/lib/api";
 
 type StartedCheck = { id: string; authorization_url: string };
 type CheckResult = {
+  account_id?: string;
   status: "waiting" | "checking" | "connected" | "disconnected" | "passed" | "failed";
   model?: string;
   models?: { slug: string; display_name: string }[];
@@ -56,7 +57,10 @@ function TokenExpiry({ expiresAt, label }: { expiresAt: string; label: string })
   );
 }
 
-export function ChatGPTCheckPanel() {
+export function ChatGPTCheckPanel({onCreateProfile}: {onCreateProfile: (accountID: string, model: string) => void}) {
+  const [accountID, setAccountID] = useState("default");
+  const [accounts, setAccounts] = useState<{id: string; connected: boolean}[]>([]);
+  async function refreshAccounts() { try { setAccounts(await http<{id: string; connected: boolean}[]>(`${endpoint}/accounts`)); } catch { /* status handles errors */ } }
   const [attempt, setAttempt] = useState<StartedCheck>();
   const [attemptId, setAttemptId] = useState<string>();
   const [result, setResult] = useState<CheckResult>();
@@ -71,6 +75,7 @@ export function ChatGPTCheckPanel() {
 
   useEffect(() => {
     setAttemptId(sessionStorage.getItem(storageKey) ?? undefined);
+    void refreshAccounts();
     setLoaded(true);
   }, []);
 
@@ -81,7 +86,7 @@ export function ChatGPTCheckPanel() {
 
     async function poll(id?: string) {
       try {
-        const path = id ? `${endpoint}/${encodeURIComponent(id)}` : endpoint;
+        const path = id ? `${endpoint}/${encodeURIComponent(id)}` : `${endpoint}?account_id=${encodeURIComponent(accountID)}`;
         const next = await http<CheckResult>(path, {
           signal: controller.signal,
         });
@@ -91,6 +96,8 @@ export function ChatGPTCheckPanel() {
           setAttempt({ id, authorization_url: next.authorization_url });
         }
         if (id && next.status === "connected") {
+          setAccountID(next.account_id || "default");
+          void refreshAccounts();
           sessionStorage.removeItem(storageKey);
           setAttemptId(undefined);
         } else if (next.status === "waiting" || next.status === "checking" || next.status === "connected") {
@@ -111,9 +118,9 @@ export function ChatGPTCheckPanel() {
       controller.abort();
       clearTimeout(timer);
     };
-  }, [attemptId, loaded, retry, starting]);
+  }, [attemptId, loaded, retry, starting, accountID]);
 
-  async function start() {
+  async function start(add = false) {
     setStarting(true);
     setAttempt(undefined);
     setAttemptId(undefined);
@@ -124,7 +131,7 @@ export function ChatGPTCheckPanel() {
     setTestMessage("");
     sessionStorage.removeItem(storageKey);
     try {
-      const next = await http<StartedCheck>(endpoint, { method: "POST" });
+      const next = await http<StartedCheck>(`${endpoint}${add ? "?add=1" : `?account_id=${encodeURIComponent(accountID)}`}`, { method: "POST" });
       setResult({ status: "waiting" });
       if (next.authorization_url) setAttempt(next);
       setAttemptId(next.id);
@@ -146,7 +153,7 @@ export function ChatGPTCheckPanel() {
     try {
       const response = await http<CheckResult>(`${endpoint}/test`, {
         method: "POST",
-        body: JSON.stringify({ model: selectedModel, manual, access_program: accessProgram }),
+        body: JSON.stringify({ model: selectedModel, manual, access_program: accessProgram, account_id: accountID }),
       });
       setTestMessage(`Connection verified. Model: ${response.model}`);
       setRetry((value) => value + 1);
@@ -169,6 +176,13 @@ export function ChatGPTCheckPanel() {
             Sign in to list the models available to your ChatGPT account and test a model you choose.
           </p>
         </div>
+        <label className="block text-sm">Connected account
+          <select className="ml-2 rounded-md border bg-background px-2 py-1" value={accountID} onChange={(event) => { setAccountID(event.target.value); setRetry((v) => v + 1); }}>
+            {(!accounts.some((a) => a.id === "default")) && <option value="default">Existing account</option>}
+            {accounts.map((a) => <option key={a.id} value={a.id}>{a.id === "default" ? "Existing account" : `Account ${a.id.slice(0, 8)}`}</option>)}
+          </select>
+        </label>
+        <Button type="button" variant="outline" disabled={starting || checking} onClick={() => void start(true)}>Add another account</Button>
         {connected ? (
           <div className="space-y-2">
             {result.expires_at && <TokenExpiry expiresAt={result.expires_at} label="Access token expires" />}
@@ -232,6 +246,9 @@ export function ChatGPTCheckPanel() {
             </p>
             <Button type="button" disabled={!selectedModel || testing} onClick={() => void testModel()}>
               {testing ? "Checking model response…" : "Test selected model"}
+            </Button>
+            <Button type="button" disabled={!selectedModel || testing} onClick={() => onCreateProfile(accountID, selectedModel)}>
+              Create model profile for this account
             </Button>
             <Button type="button" variant="outline" disabled={testing} onClick={() => void start()}>
               Reconnect ChatGPT

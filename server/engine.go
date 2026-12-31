@@ -687,8 +687,8 @@ func isThinkingOnlyTurn(messages []llm.Message) bool {
 
 func (h steerHooks) PreToolUse(ctx context.Context, name string, input []byte) (bool, string, []byte) {
 	if msg, ok := h.drain(); ok {
-		return true, "[Planner real-time steering] " + msg +
-			"\n(This is the planner's immediate instruction for this intent; the tool call was not executed — adjust your next step accordingly. If it conflicts with your current plan, this takes precedence.)", nil
+		return true, "[Main agent real-time steering] " + msg +
+			"\n(This is the main agent's immediate instruction for this intent; the tool call was not executed — adjust your next step accordingly. If it conflicts with your current plan, this takes precedence.)", nil
 	}
 	if h.budget != nil && agent.BudgetWrapupBlocks(name) && h.budget.Exhausted() {
 		return true, agent.WorkerBudgetWrapup, nil

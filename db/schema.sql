@@ -461,6 +461,7 @@ ALTER TABLE llm_profiles ADD COLUMN IF NOT EXISTS session_header_key TEXT NOT NU
 ALTER TABLE llm_profiles ADD COLUMN IF NOT EXISTS user_agent TEXT NOT NULL DEFAULT '';
 -- OpenAI access program (ChatGPT OAuth Daybreak support); backfills old databases. Default '' = omit access_programs.
 ALTER TABLE llm_profiles ADD COLUMN IF NOT EXISTS access_program TEXT NOT NULL DEFAULT '';
+ALTER TABLE llm_profiles ADD COLUMN IF NOT EXISTS chatgpt_account_id TEXT NOT NULL DEFAULT '';
 ALTER TABLE llm_profiles DROP CONSTRAINT IF EXISTS llm_profiles_access_program_check;
 ALTER TABLE llm_profiles ADD  CONSTRAINT llm_profiles_access_program_check
     CHECK (access_program IN ('','daybreak_blue','daybreak_red','standard'));

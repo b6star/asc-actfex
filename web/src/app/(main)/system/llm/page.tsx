@@ -26,7 +26,7 @@ import { Separator } from "@/components/ui/separator";
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import { Switch } from "@/components/ui/switch";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
-import { api } from "@/lib/api";
+import { api, http } from "@/lib/api";
 import type { LLMPoolMember, LLMPoolStatus, LLMProfile, LLMRetryOverride } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
@@ -317,11 +317,13 @@ function PoolSheet({
 
 function ProfileSheet({
   profile,
+  chatgptPreset,
   open,
   onOpenChange,
   onSaved,
 }: {
   profile: LLMProfile | null; // null = create
+  chatgptPreset?: { accountID: string; model: string } | null;
   open: boolean;
   onOpenChange: (o: boolean) => void;
   onSaved: (id: string) => void;
@@ -345,6 +347,9 @@ function ProfileSheet({
   const [maxTokens, setMaxTokens] = React.useState("0"); // per-reply output cap; 0 = not sent
   const [maxTokensField, setMaxTokensField] = React.useState(NONE); // which field name carries the cap; NONE = max_tokens
   const [accessProgram, setAccessProgram] = React.useState(""); // ChatGPT OAuth Daybreak access program; empty = not sent
+  const [chatgptAccountID, setChatgptAccountID] = React.useState("default");
+  const [chatgptAccounts, setChatgptAccounts] = React.useState<{id: string; connected: boolean}[]>([]);
+  React.useEffect(() => { if (open) void http<{id: string; connected: boolean}[]>("/llm/chatgpt-check/accounts").then(setChatgptAccounts).catch(() => setChatgptAccounts([])); }, [open]);
   const [sessionHeaderKey, setSessionHeaderKey] = React.useState(""); // custom session header name; empty = not sent
   const [userAgent, setUserAgent] = React.useState(""); // custom User-Agent; empty = keep the default UA
   const [retry, setRetry] = React.useState<LLMRetryOverride>(ZERO_OVERRIDE); // retry override for this profile; all 0 = follow the global
@@ -358,16 +363,16 @@ function ProfileSheet({
   // the drawer is a clean start, leaving no leftovers from the previous profile.
   React.useEffect(() => {
     if (!open) return;
-    setName(profile?.name ?? "");
+    setName(profile?.name ?? (chatgptPreset ? `ChatGPT ${chatgptPreset.accountID === "default" ? "existing" : chatgptPreset.accountID.slice(0, 8)}` : ""));
     setFormat(
       profile?.format === "openai" ||
         profile?.format === "openai-responses" ||
         profile?.format === "ollama" ||
         profile?.format === "chatgpt"
         ? profile.format
-        : "anthropic",
+        : chatgptPreset ? "chatgpt" : "anthropic",
     );
-    setModel(profile?.model ?? "");
+    setModel(profile?.model ?? chatgptPreset?.model ?? "");
     setBaseUrl(profile?.base_url ?? "");
     setProxy(profile?.proxy ?? "");
     setRps(String(profile?.rate_per_second ?? 0));
@@ -381,6 +386,7 @@ function ProfileSheet({
     setMaxTokens(String(profile?.max_tokens ?? 0));
     setMaxTokensField(fromStore(profile?.max_tokens_field));
     setAccessProgram(profile?.access_program ?? "");
+    setChatgptAccountID(profile?.chatgpt_account_id || chatgptPreset?.accountID || "default");
     setSessionHeaderKey(profile?.session_header_key ?? "");
     setUserAgent(profile?.user_agent ?? "");
     setRetry(profile?.retry ?? ZERO_OVERRIDE);
@@ -388,7 +394,7 @@ function ProfileSheet({
     setKeyHint(profile?.api_key_hint ?? "");
     setModels([]);
     setModelsOpen(false);
-  }, [open, profile]);
+  }, [open, profile, chatgptPreset]);
 
   const profileId = profile ? Number(profile.id) : undefined;
 
@@ -476,6 +482,7 @@ function ProfileSheet({
         session_header_key: sessionHeaderKey.trim(),
         user_agent: userAgent.trim(),
         access_program: format === "chatgpt" ? accessProgram : "",
+        chatgpt_account_id: format === "chatgpt" ? chatgptAccountID : "",
         retry,
       });
       if (isNew) toast.success(`Created: ${name.trim()} (use "Set as active" on its card to enable it)`);
@@ -663,6 +670,11 @@ function ProfileSheet({
           {format === "chatgpt" ? (
             <div className="grid gap-2 rounded-lg border border-dashed p-3">
               <Label>ChatGPT OAuth connection</Label>
+              <Label htmlFor="p-chatgpt-account">Account</Label>
+              <select id="p-chatgpt-account" className="rounded-md border bg-background px-3 py-2 text-sm" value={chatgptAccountID} onChange={(event) => setChatgptAccountID(event.target.value)}>
+                {(!chatgptAccounts.some((a) => a.id === "default")) && <option value="default">Existing account</option>}
+                {chatgptAccounts.map((a) => <option key={a.id} value={a.id}>{a.id === "default" ? "Existing account" : `Account ${a.id.slice(0, 8)}`} {a.connected ? "" : "(sign in required)"}</option>)}
+              </select>
               <p className="text-muted-foreground text-xs">
                 This profile authenticates with the ChatGPT OAuth connection instead of a static API key. Connect the account
                 once in the <b>ChatGPT</b> tab; the access token is refreshed automatically when it expires, so long tasks keep
@@ -893,7 +905,9 @@ export default function LLMPage() {
   // from "Edit X" to "New". editing = null means create.
   const [editOpen, setEditOpen] = React.useState(false);
   const [editing, setEditing] = React.useState<LLMProfile | null>(null);
+  const [chatgptPreset, setChatgptPreset] = React.useState<{accountID: string; model: string} | null>(null);
   const openEditor = React.useCallback((p: LLMProfile | null) => {
+    setChatgptPreset(null);
     setEditing(p);
     setEditOpen(true);
   }, []);
@@ -1083,11 +1097,15 @@ export default function LLMPage() {
           <RetryPolicyPanel />
         </TabsContent>
         <TabsContent value="chatgpt" className="mt-4">
-          <ChatGPTCheckPanel />
+          <ChatGPTCheckPanel onCreateProfile={(accountID, model) => {
+            setEditing(null);
+            setChatgptPreset({accountID, model});
+            setEditOpen(true);
+          }} />
         </TabsContent>
       </Tabs>
 
-      <ProfileSheet profile={editing} open={editOpen} onOpenChange={setEditOpen} onSaved={() => void load()} />
+      <ProfileSheet profile={editing} chatgptPreset={chatgptPreset} open={editOpen} onOpenChange={setEditOpen} onSaved={() => void load()} />
       <PoolSheet open={poolOpen} onOpenChange={setPoolOpen} pool={pool} onReload={loadPool} />
     </div>
   );

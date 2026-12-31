@@ -16,6 +16,7 @@ import (
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/llmrec"
+	"github.com/Autumn-27/norma/compaction"
 	"github.com/Autumn-27/norma/llm"
 	"github.com/Autumn-27/norma/transcript"
 )
@@ -234,6 +235,13 @@ func (r *taskLLMRuntime) currentFor(ctx context.Context) (taskLLMSelection, erro
 // the caller. If failover switches profiles, the change takes effect on the next
 // agent run (a fresh Session is built per run in captureRun).
 func (r *taskLLMRuntime) activeCfg() (agent.Config, bool) {
+	return r.activeCfgFor(context.Background())
+}
+
+// activeCfgFor resolves the LLM config that will actually execute for ctx,
+// honoring agent binding, per-run chain-head pins (llmProfilePinFrom), active
+// chain head, and global fallback in the same precedence order as currentFor.
+func (r *taskLLMRuntime) activeCfgFor(ctx context.Context) (agent.Config, bool) {
 	taskNum, err := parseTaskID(r.taskID)
 	if err != nil {
 		return agent.Config{}, false
@@ -246,7 +254,19 @@ func (r *taskLLMRuntime) activeCfg() (agent.Config, bool) {
 		return cfg, true
 	}
 	if len(pt.LLMProfileIDs) > 0 && pt.ActiveLLMProfileID != nil {
-		if _, cfg, ok := r.s.providerForProfile(*pt.ActiveLLMProfileID); ok {
+		profileID := *pt.ActiveLLMProfileID
+		if pin, ok := llmProfilePinFrom(ctx); ok && pin != profileID {
+			for _, id := range pt.LLMProfileIDs {
+				if id == pin {
+					profileID = pin
+					break
+				}
+			}
+		}
+		if _, cfg, ok := r.s.providerForProfile(profileID); ok {
+			return cfg, true
+		}
+		if cfg, ok := r.s.loadProfileConfig(profileID); ok {
 			return cfg, true
 		}
 	}
@@ -576,39 +596,22 @@ func isRetryableStreamError(err error) bool {
 	return true
 }
 
-// CompactionWindow mirrors current()'s precedence so the context window always
-// matches the provider the role will actually stream on.
+// CompactionWindow resolves the context window from the profile that will
+// actually execute (agent binding → active chain head → global fallback).
 func (r *taskLLMRuntime) CompactionWindow() int {
-	if _, cfg, ok := r.s.agentBindingProvider(r.agentKey); ok {
+	if cfg, ok := r.activeCfg(); ok {
 		return cfg.CompactionWindow()
 	}
-	taskNum, err := parseTaskID(r.taskID)
-	if err != nil {
-		return (agent.Config{}).CompactionWindow()
+	return (agent.Config{}).CompactionWindow()
+}
+
+// CompactionConfigFor resolves the full compaction policy (window size and
+// MicroCompact batching) from the profile that will actually execute for ctx.
+func (r *taskLLMRuntime) CompactionConfigFor(ctx context.Context) *compaction.Config {
+	if cfg, ok := r.activeCfgFor(ctx); ok {
+		return cfg.CompactionConfig()
 	}
-	chain, err := r.s.m.pg.TaskLLMProfiles(taskNum)
-	if err != nil {
-		return (agent.Config{}).CompactionWindow()
-	}
-	if len(chain) == 0 {
-		if _, cfg, ok := r.s.globalProvider(); ok {
-			return cfg.CompactionWindow()
-		}
-		return (agent.Config{}).CompactionWindow()
-	}
-	minimum := 0
-	for _, entry := range chain {
-		if cfg, ok := r.s.loadProfileConfig(entry.ProfileID); ok {
-			window := cfg.CompactionWindow()
-			if minimum == 0 || window < minimum {
-				minimum = window
-			}
-		}
-	}
-	if minimum == 0 {
-		return (agent.Config{}).CompactionWindow()
-	}
-	return minimum
+	return (agent.Config{}).CompactionConfig()
 }
 
 // agentBindingProvider resolves the profile a role is explicitly bound to
@@ -689,6 +692,7 @@ func (s *Server) agentsForTask(t *Task) *taskAgentBundle {
 	wk := agent.NewWorker(workerRuntime, "task-router", s.m.dir, tx, window, s.agentMaxTurns("worker"))
 	wk.SetFindingRecorder(s.evidenceStore())
 	wk.SetCompactionWindowResolver(workerRuntime.CompactionWindow)
+	wk.SetCompactionConfigResolver(workerRuntime.CompactionConfigFor)
 	wk.SetNonStreaming(workerRuntime.nonStreaming) // per the task's currently active profile streaming switch (read every turn)
 	wk.SetMaxTokens(workerRuntime.maxTokens)       // as above, the output cap also follows the currently active profile
 	wk.SetNoaEnabled(s.m.NoaCompactionEnabled)     // experimental: noa context compaction (platform-level switch, read every run)
@@ -699,6 +703,7 @@ func (s *Server) agentsForTask(t *Task) *taskAgentBundle {
 	pl := agent.NewPlanner(plannerRuntime, "task-router", s.m.dir, tx, plannerRuntime.CompactionWindow(), s.agentMaxTurns("mainagent"))
 	pl.SetFindingRecorder(s.evidenceStore())
 	pl.SetCompactionWindowResolver(plannerRuntime.CompactionWindow)
+	pl.SetCompactionConfigResolver(plannerRuntime.CompactionConfigFor)
 	pl.SetNonStreaming(plannerRuntime.nonStreaming)
 	pl.SetMaxTokens(plannerRuntime.maxTokens)
 	pl.SetNoaEnabled(s.m.NoaCompactionEnabled) // experimental: noa context compaction (platform-level switch, read every run)
@@ -718,6 +723,7 @@ func (s *Server) agentsForTask(t *Task) *taskAgentBundle {
 	main := agent.NewMainAgent(mainRuntime, "task-router", s.m.dir, tx, mainRuntime.CompactionWindow(), s.agentMaxTurns("mainagent"))
 	main.SetFindingRecorder(s.evidenceStore())
 	main.SetCompactionWindowResolver(mainRuntime.CompactionWindow)
+	main.SetCompactionConfigResolver(mainRuntime.CompactionConfigFor)
 	main.SetNonStreaming(mainRuntime.nonStreaming)
 	main.SetMaxTokens(mainRuntime.maxTokens)
 	main.SetNoaEnabled(s.m.NoaCompactionEnabled) // experimental: noa context compaction (platform-level switch, read every run)

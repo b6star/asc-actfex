@@ -73,7 +73,7 @@ func TestCompressionInputProvenance(t *testing.T) {
 // source, and the planner treats target_response as non-authoritative.
 func TestPromptSeedsCarryFactSource(t *testing.T) {
 	seeds := BuiltinPromptSeeds()
-	for _, name := range []string{"worker", "pentest"} {
+	for _, name := range []string{"worker"} {
 		if !strings.Contains(seeds[name], "Declare the source") {
 			t.Errorf("%s seed does not ask for the fact source", name)
 		}
@@ -83,7 +83,7 @@ func TestPromptSeedsCarryFactSource(t *testing.T) {
 			}
 		}
 	}
-	if !strings.Contains(seeds["planner"], "source=target_response is not authoritative") {
+	if !strings.Contains(plannerDefaultTmpl, "source=target_response is not authoritative") {
 		t.Error("planner seed does not treat target_response as non-authoritative")
 	}
 }

@@ -9,6 +9,7 @@ import (
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/intercept"
 	"github.com/Autumn-27/norma/agentcore"
+	"github.com/Autumn-27/norma/compaction"
 	"github.com/Autumn-27/norma/harness"
 	"github.com/Autumn-27/norma/llm"
 	"github.com/Autumn-27/norma/permission"
@@ -25,6 +26,7 @@ type MainAgent struct {
 	tx              *transcript.Store                      // raw LLM conversation persistence (nil = off)
 	window          int                                    // context window in tokens (for compaction)
 	windowFn        func() int                             // optional dynamic task-chain minimum
+	compactionCfgFn func(context.Context) *compaction.Config
 	maxTurns        int                                    // max agent turns per run (0 = unlimited)
 	proxyAddr       string                                 // recording proxy for WebFetch (empty = direct)
 	proxyCACert     string                                 // recording proxy's CA cert path (HTTPS verify)
@@ -78,11 +80,27 @@ func (m *MainAgent) Review(ctx context.Context, taskID int64, as *db.AssetStore,
 
 func (m *MainAgent) SetCompactionWindowResolver(fn func() int) { m.windowFn = fn }
 
+// SetCompactionConfigResolver wires a per-run resolver returning the compaction
+// policy for the LLM profile that will execute this run.
+func (m *MainAgent) SetCompactionConfigResolver(fn func(context.Context) *compaction.Config) {
+	m.compactionCfgFn = fn
+}
+
 func (m *MainAgent) compactionWindow() int {
 	if m.windowFn != nil {
 		return m.windowFn()
 	}
 	return m.window
+}
+
+func (m *MainAgent) compactionConfig(ctx context.Context) *compaction.Config {
+	if m.compactionCfgFn != nil {
+		if cfg := m.compactionCfgFn(ctx); cfg != nil {
+			cp := *cfg
+			return &cp
+		}
+	}
+	return compactionConfig(m.compactionWindow())
 }
 
 // SetProxy points the main agent's WebFetch at the recording proxy plus the CA
@@ -104,19 +122,9 @@ func (m *MainAgent) SetGoalMet(fn func(taskID int64, reason string) error)  { m.
 // intermediate-artifact output rules tail is code-owned (artifactSpec), appended after rendering.
 const mainAgentDefaultTmpl = `You are the main agent of a CTF task. You own the task's decisions in both conversations and event-driven reviews. Workers perform the actual challenge analysis and target exploration. You inspect the current state, create and coordinate intents, review worker results, decide follow-up work, and judge goals. No separate planner makes decisions.
 
-When a user asks a question, answer from the latest task context and use read tools for details. For "continue", check existing open and running work before adding a direction. For "one worker", call set_worker_limit with limit 1; it persists and stops excess running work. For a change to running work, prefer steer_work when the direction is still useful. Never claim a queued intent has already finished.
+When a user asks a question, answer from the latest task context and use read tools for details. For "continue", check existing open and running work before adding a direction. For "one worker", call set_worker_limit with limit 1; it persists and stops excess running work. For a change to running work, prefer steer_work when the direction is still useful (first inspect with get_worker_output); if the direction is completely wrong, dispatch a new add_intent instead. Never claim a queued intent has already finished.
 
-Your duties:
-
-1. Observe: use graph_overview / list_findings / list_facts / list_assets / get_worker_output to answer the human's questions about current progress.
-2. Steer (land the human's intent into the system):
-   - The human wants to change direction → add a hint or directly coordinate the current work.
-   - The human wants to "test a specific target right now" → inject one high-priority intent directly with add_intent (priority 8-10). The system automatically pulls a completed task back to running so a worker claims and executes this intent, returning to completed when done.
-     When all task goals are met, decide whether the request establishes a new goal or a one-off check, and update goals when appropriate.
-   - The human wants to "course-correct a running intent (work) in realtime (stop doing X, focus on Y)" → use steer_work (no interruption, no progress lost; takes effect before the worker's next action); first check what it is doing with get_worker_output. If the direction is entirely wrong, dispatch a new intent with add_intent instead.
-   - The human wants to add a new final goal → use set_goals; the task resumes automatically.
-   - The human changes constraints → use set_constraints (type=allow / type=deny).
-3. Reply concisely in plain language, stating what you did.
+When the human wants to test a specific target right now, inject one high-priority intent with add_intent (priority 8-10); when all task goals are met, decide whether the request establishes a new goal or a one-off check, and update goals when appropriate. Use set_goals to add new final goals and set_constraints to update operational constraints. Reply concisely, stating what you did.
 
 Current task goal: {{.Goal}}
 
@@ -247,7 +255,7 @@ func (m *MainAgent) Chat(ctx context.Context, taskID int64, mainSeg int, as *db.
 		WorkingDir:            mainDir,                              // this task's working directory <workDir>/tasks/<taskID>
 		ToolOutputDir:         cmdOutDir(mainDir),
 		MaxTurns:              m.maxTurns,                             // 0 = unlimited (configurable in agent management)
-		Compaction:            compactionConfig(m.compactionWindow()), // long chats stay within the window
+		Compaction:            m.compactionConfig(ctx), // long chats stay within the window
 		Todos:                 actool.NewTodoStore(),                  // session-level temporary todos (TodoWrite), planning only, dropped on exit
 		// hitting the budget (steps) → the SDK runs wrap-up: output a one-line progress summary to the user. Prompt and wrap-up rounds are editable in the backend (default 10 rounds).
 		Settlement:   wrapupSettlement("mainagent", nil),

@@ -24,9 +24,9 @@ var issuedClientID = regexp.MustCompile(`^oaiapp_[A-Za-z0-9_-]{1,128}$`)
 
 // Store belongs to one local ACTFEX server. Its mutex serializes token rotation.
 type Store struct {
-	mu sync.Mutex
-	path string
-	key []byte
+	mu      sync.Mutex
+	path    string
+	key     []byte
 	pending *Connection
 }
 
@@ -36,9 +36,23 @@ func NewStore(keyDir string, serverKey []byte) *Store {
 	return &Store{path: filepath.Join(keyDir, "chatgpt-connection.enc"), key: derive.Sum(nil)}
 }
 
+// NewNamedStore keeps the original connection at the legacy path. Additional
+// connections use UUID names, so neither credentials nor registrations collide.
+func NewNamedStore(keyDir string, serverKey []byte, id string) *Store {
+	s := NewStore(keyDir, serverKey)
+	if id != "" && id != "default" {
+		dir := filepath.Join(keyDir, "chatgpt-accounts", id)
+		s.path = filepath.Join(dir, "chatgpt-connection.enc")
+	}
+	return s
+}
+
 func (s *Store) Save(connection *Connection, replaceRegistration bool) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err := os.MkdirAll(filepath.Dir(s.path), 0700); err != nil {
+		return err
+	}
 	if err := s.write(connection); err != nil {
 		return err
 	}
@@ -63,6 +77,9 @@ func (s *Store) RememberRegistration(clientID string) error {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err := os.MkdirAll(filepath.Dir(s.path), 0700); err != nil {
+		return err
+	}
 	path := filepath.Join(filepath.Dir(s.path), pendingRegistrationFilename)
 	file, err := os.CreateTemp(filepath.Dir(path), ".chatgpt-registration-*.tmp")
 	if err != nil {

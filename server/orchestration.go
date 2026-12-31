@@ -178,7 +178,7 @@ func (s *Server) delegateToTask(ctx context.Context, in json.RawMessage, pick fu
 
 func (s *Server) toolListTasks() actool.CoreTool {
 	return roTool("list_tasks",
-		"List all tasks (id/description/goal/status/run duration/parent task/LLM profile). The orchestration agent uses it to keep the big picture, see which tasks have been stuck too long, and which LLM each task uses. Run duration: running = created→now, terminal = created→last activity (seconds). llm_profile: the profile name used by the task's planner/worker; (active profile) = follows the global active one.",
+		"List all tasks (id/description/goal/status/run duration/parent task/LLM profile). The orchestration agent uses it to keep the big picture, see which tasks have been stuck too long, and which LLM each task uses. Run duration: running = created→now, terminal = created→last activity (seconds). llm_profile: the profile name used by the task's main agent and workers; (active profile) = follows the global active one.",
 		objSchema(map[string]any{}),
 		func(context.Context, json.RawMessage) (actool.Result, error) {
 			lastAct, _ := s.m.PG().LastActivityAll()
@@ -249,10 +249,10 @@ func (s *Server) toolSpawnTask() actool.CoreTool {
 			"goal":                   strParam("task goal (what to achieve)"),
 			"parent_ref":             strParam("optional: parent task id (for parent-child linking)"),
 			"source_task_ids":        map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": fmt.Sprintf("optional: ids of source tasks to inherit read-only (at most %d). The subtask may read the assets/conclusions those tasks already explored as its starting point; unlike parent_ref's plain parent-child pointer, this is content inheritance.", db.MaxTaskSourceCount)},
-			"llm_profile_id":         map[string]any{"type": "integer", "description": "optional: the LLM profile id this subtask's planner/worker uses (see list_llm_profiles); empty inherits the parent task, then falls back to the global active profile"},
+			"llm_profile_id":         map[string]any{"type": "integer", "description": "optional: the LLM profile id used by this subtask's main agent and workers (see list_llm_profiles); empty inherits the parent task, then falls back to the global active profile"},
 			"timeout_seconds":        map[string]any{"type": "integer", "description": "optional: task-level timeout (seconds). When it fires, a graceful wrap-up runs and the task enters the timeout terminal state; empty or 0 = no time limit"},
-			"plan_heartbeat_seconds": map[string]any{"type": "integer", "description": "optional: planner heartbeat interval (seconds). When this much time has passed since the last planning round ended/the task started with no trigger in between → run one planning round (deadlock backstop + wakes the planner to supervise in-flight workers). Empty or 0 = default 600 (10min);"},
-			"seed_first_intent":      map[string]any{"type": "boolean", "description": "optional: enable for simple tasks to issue one seed intent at creation (content = description + goal) so a worker can start testing right away without waiting for the first planner round; default false (the standard plan-then-execute flow)."},
+			"plan_heartbeat_seconds": map[string]any{"type": "integer", "description": "optional: main agent review interval (seconds). When this much time has passed since the last review ended/the task started with no trigger in between → run one review (deadlock backstop + wakes the main agent to supervise in-flight workers). Empty or 0 = default 600 (10min);"},
+			"seed_first_intent":      map[string]any{"type": "boolean", "description": "optional: enable for simple tasks to issue one seed intent at creation (content = description + goal) so a worker can start testing right away without waiting for the first main agent review; default false (the standard plan-then-execute flow)."},
 		}, "description", "goal"),
 		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 			var a struct {
@@ -353,7 +353,7 @@ func (s *Server) toolSpawnTask() actool.CoreTool {
 }
 
 func (s *Server) toolPauseTask() actool.CoreTool {
-	return wrTool("pause_task", "Pause the given task (stops its planner/worker loops).",
+	return wrTool("pause_task", "Pause the given task (stops its main agent reviews and workers).",
 		objSchema(map[string]any{"task_id": strParam("the id of the task to pause")}, "task_id"),
 		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
 			var a struct {
@@ -388,7 +388,7 @@ func (s *Server) toolListTaskFindings() actool.CoreTool {
 }
 
 func (s *Server) toolAddHint() actool.CoreTool {
-	return wrTool("add_task_hint", "Inject a strategic hint into the given task (that task's planner will read it when generating intents next round).\n"+
+	return wrTool("add_task_hint", "Inject a strategic hint into the given task (that task's main agent will read it at its next review).\n"+
 		"★Batch first: submit several hints at once in the hints array (returns an ids array, same length and order as hints, failed entries id=0); for a single hint, omit hints and pass the top-level text directly.",
 		objSchema(map[string]any{
 			"task_id":      strParam("task id"),
@@ -568,6 +568,7 @@ func (s *Server) seedOrchestrationTools() {
 	s.reseedUnifiedMainPrompt()
 	s.reseedPlannerPrompt()           // planner prompt: rewrites the "zero intents" justification rules + adds quantitative acceptance checks (one-time)
 	s.reseedWorkerPrompt()            // worker prompt: adds the evidence bar for negative conclusions (one-time)
+	s.reseedWorkerCTFPrompt()         // worker prompt: pentest default → CTF default, edited prompts kept (one-time)
 	s.seedReporterAgent()             // seeds the "report writer" agent + tool bindings + finding trigger (one-time)
 	s.upgradeReporterTriggerMessage() // backfill migration for old DBs: makes the reporter send evidence_version back (one-time)
 	s.seedFindingTrafficTools()       // adds optional evidence params and read-only evidence tools, preserving user config
@@ -575,6 +576,7 @@ func (s *Server) seedOrchestrationTools() {
 	s.seedFindingVerificationSchema() // S1: poe_level / evidence_quotes on update_finding_report, added once per DB
 	s.seedFindingEvidenceSchema()     // optional counterevidence / confidence_rationale on report_finding, added once per DB
 	s.seedFactSourceSchema()          // source enum on record_fact, added once per DB
+	s.seedMainAgentToolWording()      // tool texts: "planner" → "main agent"
 	s.seedTaskScopeDescription()      // add_task_scope: "coverage scope, not enforced" replaces the authorization-boundary text
 	// Note: pentest's default tool bindings need no migration — BuiltinToolSeeds already seeds
 	// list_assets/insert_assets/report_finding/list_findings/list_companies together with
@@ -877,6 +879,65 @@ func (s *Server) reseedWorkerPrompt() {
 		return
 	}
 	log.Printf("[prompts] worker prompt: appended a new default version (context-lookup section narrowed to list_assets/list_findings, dropping list_facts/node_detail/asset_neighbors, one-time)")
+}
+
+// reseedWorkerCTFPrompt moves existing databases from the former pentest worker
+// prompt to the CTF default. Only an untouched copy of the old default is replaced,
+// so an operator's edited prompt stays current; the old text remains in the
+// version history. The flag keeps a later manual restore of the old text in place.
+func (s *Server) reseedWorkerCTFPrompt() {
+	const flag = "worker_prompt_ctf_v1"
+	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
+		return
+	}
+	a, err := s.m.pg.GetAgentByKey("worker")
+	if err != nil || a == nil {
+		return
+	}
+	cur, err := s.m.pg.CurrentPrompt(a.ID)
+	if err != nil {
+		log.Printf("[prompts] failed to read the worker prompt: %v", err)
+		return // flag not set; retried on next startup
+	}
+	switch cur {
+	case agent.WorkerPentestPrompt:
+		if _, err := s.m.pg.ResetPromptToDefault(a.ID, agent.BuiltinPromptSeeds()["worker"]); err != nil {
+			log.Printf("[prompts] failed to switch the worker prompt to the CTF default: %v", err)
+			return
+		}
+		log.Printf("[prompts] worker prompt: switched to the CTF default (previous version kept in history, one-time)")
+	case agent.BuiltinPromptSeeds()["worker"]:
+	default:
+		log.Printf("[prompts] worker prompt was edited; left as is (restore the default to get the CTF prompt)")
+	}
+	_ = s.m.pg.SetSetting(flag, "true")
+}
+
+// plannerToolWording lists tool texts that named the removed planner role.
+var plannerToolWording = []struct{ key, old, new string }{
+	{"record_fact", "is for the planner to decide globally", "is for the main agent to decide globally"},
+	{"add_hint", "the planner reads it the next time it generates intents", "the main agent reads it at its next review"},
+	{"pause_task", "(stops its planner/worker loops)", "(stops its main agent reviews and workers)"},
+	{"list_tasks", "used by the task's planner/worker", "used by the task's main agent and workers"},
+	{"spawn_task", "the LLM profile id this subtask's planner/worker uses", "the LLM profile id used by this subtask's main agent and workers"},
+	{"spawn_task", "planner heartbeat interval", "main agent review interval"},
+	{"spawn_task", "since the last planning round ended", "since the last review ended"},
+	{"spawn_task", "run one planning round", "run one review"},
+	{"spawn_task", "wakes the planner to supervise", "wakes the main agent to supervise"},
+	{"spawn_task", "without waiting for the first planner round", "without waiting for the first main agent review"},
+	{"add_task_hint", "(that task's planner will read it when generating intents next round)", "(that task's main agent will read it at its next review)"},
+}
+
+// seedMainAgentToolWording brings already-seeded tool rows to the main-agent
+// wording (SeedTool is first-insert only). Only the exact old phrases are replaced,
+// so operator edits, bindings and enabled flags are untouched. Idempotent.
+func (s *Server) seedMainAgentToolWording() {
+	for _, w := range plannerToolWording {
+		if _, err := s.m.pg.Exec(`UPDATE tools SET description=replace(description,$2,$3), schema=replace(schema::text,$2,$3)::jsonb, updated_at=now()
+WHERE key=$1 AND system AND (position($2 in description)>0 OR position($2 in schema::text)>0)`, w.key, w.old, w.new); err != nil {
+			log.Printf("[tools] update %s wording: %v", w.key, err)
+		}
+	}
 }
 
 // reporterToolCallMessage must unconditionally require reading get_finding_traffic once before writing the report.

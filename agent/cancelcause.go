@@ -38,11 +38,11 @@ func WorkPausedForOperator(workerName string) *AbortCause {
 var (
 	// Task-level execution context.
 	AbortPausedByUser = cause("paused_by_user", "The user paused the task",
-		"The user paused the task via the task control API (POST /api/tasks/{id}/control, action=pause). This Planner/Worker run was actively cancelled; running intents return to frontier(open) and are re-claimed and executed from scratch after the task resumes")
+		"The user paused the task via the task control API (POST /api/tasks/{id}/control, action=pause). This main agent/Worker run was actively cancelled; running intents return to frontier(open) and are re-claimed and executed from scratch after the task resumes")
 	AbortPausedByOrchestrator = cause("paused_by_orchestrator", "The orchestrating agent paused the task",
-		"The orchestrating agent called the pause_task tool to pause this task. This Planner/Worker run was actively cancelled; running intents return to frontier(open) and are executed again after resuming")
+		"The orchestrating agent called the pause_task tool to pause this task. This main agent/Worker run was actively cancelled; running intents return to frontier(open) and are executed again after resuming")
 	AbortTaskDeleted = cause("task_deleted", "The task was deleted",
-		"The task is being deleted (DELETE /api/tasks/{id}); the deletion barrier has cancelled the task's running Planner, Worker, and main agent; this run's results will not be used")
+		"The task is being deleted (DELETE /api/tasks/{id}); the deletion barrier has cancelled the task's running main agent and Workers; this run's results will not be used")
 	AbortPausedOnReload = cause("paused_on_reload", "Restored the paused state on startup",
 		"On startup the backend restored the task pause from the state persisted in the database. This run was cancelled; normally no agent is running during the restore phase")
 	AbortGoalMet = cause("goal_met", "The main agent judged the goals met",

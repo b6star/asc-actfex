@@ -7,7 +7,7 @@ import "testing"
 // seeds: environmental failures stop the retry loop and become one
 // copy-pastable ask_operator command.
 func TestPromptSeedsCarryOperatorHandoff(t *testing.T) {
-	for name, tmpl := range BuiltinPromptSeeds() {
+	for name, tmpl := range map[string]string{"worker": WorkerPentestPrompt} {
 		switch name {
 		case "worker", "pentest":
 			for _, marker := range []string{

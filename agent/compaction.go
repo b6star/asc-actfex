@@ -562,7 +562,7 @@ func (c *Compactor) compress(ctx context.Context, g *coldGraph, b block, nodeByI
 const compressionSystem = compressionSystemPrompt + untrustedDataRules + compactorDataRule
 
 // compressionSystemPrompt is the §4 body prompt.
-const compressionSystemPrompt = `You are compressing a group of [interconnected] exploration nodes into one consolidated conclusion (body), so the planner can quickly grasp "what this area has already established".
+const compressionSystemPrompt = `You are compressing a group of [interconnected] exploration nodes into one consolidated conclusion (body), so the main agent can quickly grasp "what this area has already established".
 
 The input is a connected sub-graph:
 - Nodes: each line is the summary (one sentence) of an intent or a fact, with id, kind (intent/fact), state, and confidence (if any).
@@ -573,7 +573,7 @@ Write the body accordingly:
 1. Synthesize, don't enumerate: follow the relations to chain the causality (which fact spawned which intent, which intent produced which conclusion), telling "what this area of exploration concluded" — do not copy each summary verbatim.
 2. Preserve distinctions: state differing conclusions separately; don't blend them into one vague sentence.
 3. Preserve evidence strength: mark conclusions carrying confidence as observed / inferred; for inferred negative/doubtful conclusions, point out they are only inferences and can be rechecked — don't write them as settled facts.
-4. Include ids: annotate each conclusion with its source node ids (e.g. "…(#12,#28)"), so the planner can restore the original nodes by id.
+4. Include ids: annotate each conclusion with its source node ids (e.g. "…(#12,#28)"), so the main agent can restore the original nodes by id.
 5. State positively, write only what the input contains: no speculation, no judgments absent from the input.
 6. Length adapts to content: short when there are few conclusions, long enough when there are many distinct ones — but overall significantly shorter than the sum of all input summaries.
 

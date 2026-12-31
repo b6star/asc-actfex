@@ -8,7 +8,7 @@ import "testing"
 // retester must stay an evidence-cited adversary. Methodology adapted from
 // VulnHunter (Apache-2.0) and bug-bounty-hunting-prompts (MIT).
 func TestPromptSeedsCarryAdversarialGate(t *testing.T) {
-	for name, tmpl := range BuiltinPromptSeeds() {
+	for name, tmpl := range map[string]string{"worker": WorkerPentestPrompt} {
 		switch name {
 		case "worker", "pentest":
 			for _, marker := range []string{

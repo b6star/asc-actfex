@@ -28,6 +28,7 @@ import (
 	"github.com/Autumn-27/artex/llmrec"
 	"github.com/Autumn-27/artex/report"
 	"github.com/Autumn-27/artex/traffic"
+	"github.com/Autumn-27/norma/compaction"
 	"github.com/Autumn-27/norma/llm"
 	actool "github.com/Autumn-27/norma/tool"
 	"github.com/Autumn-27/norma/transcript"
@@ -165,7 +166,7 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 		profChatAgents: map[int64]*agent.ChatAgent{},
 		provByProfile:  map[int64]*provEntry{}, llmHealth: newLLMHealthRegistry(m.pg),
 		taskAgents: map[string]*taskAgentBundle{}, archiveWake: make(chan struct{}, 1),
-		loginLimit: newLoginLimiter(time.Now), chatGPTCheck: chatGPTCheckState{dataDir: dataDir, store: chatgptcheck.NewStore(keyDir, key)}}
+		loginLimit: newLoginLimiter(time.Now), chatGPTCheck: chatGPTCheckState{dataDir: dataDir, keyDir: keyDir, serverKey: key, store: chatgptcheck.NewStore(keyDir, key)}}
 	for _, o := range opts {
 		o(s)
 	}
@@ -363,6 +364,16 @@ func (s *Server) applyChatGPTAuth(cfg *agent.Config, format string) {
 	cfg.TokenSource = s.chatGPTCheck.store.AccessToken
 }
 
+func (s *Server) applyChatGPTProfileAuth(cfg *agent.Config, p *db.LLMProfile) {
+	if p.Format != "chatgpt" {
+		return
+	}
+	store := s.chatGPTCheck.accountStore(p.ChatGPTAccountID)
+	if store != nil {
+		cfg.TokenSource = store.AccessToken
+	}
+}
+
 // loadLLMConfig reads the active LLM profile from PG (llm_profiles).
 func (s *Server) loadLLMConfig() (agent.Config, bool) {
 	p, err := s.m.pg.ActiveProfile()
@@ -371,6 +382,7 @@ func (s *Server) loadLLMConfig() (agent.Config, bool) {
 	}
 	cfg := agent.ConfigFrom(p.Format, p.Model, p.BaseURL, p.APIKey, p.Proxy)
 	s.applyChatGPTAuth(&cfg, p.Format)
+	s.applyChatGPTProfileAuth(&cfg, p)
 	cfg.RatePerSecond, cfg.RatePerMinute = p.RatePerSecond, p.RatePerMinute
 	cfg.ContextWindowK = p.ContextWindowK
 	cfg.ThinkingType = p.ThinkingType
@@ -481,6 +493,10 @@ func maxTokensResolver(cfg agent.Config) func() int {
 	return func() int { return maxTokens }
 }
 
+func compactionConfigResolver(cfg agent.Config) func() *compaction.Config {
+	return func() *compaction.Config { return cfg.CompactionConfig() }
+}
+
 // applyLLM (re)builds the planner/worker/main-agent from cfg and installs them on
 // the running engine as the GLOBAL active pair. Safe to call at runtime (UI configures LLM).
 func (s *Server) applyLLM(cfg agent.Config) error {
@@ -533,6 +549,7 @@ func (s *Server) applyLLM(cfg agent.Config) error {
 	s.chatAgent.SetGuard(s.chatGuard())
 	s.chatAgent.SetNonStreaming(nonStreamingResolver(cfg))
 	s.chatAgent.SetMaxTokens(maxTokensResolver(cfg))
+	s.chatAgent.SetCompactionConfigResolver(compactionConfigResolver(cfg))
 	s.chatAgent.SetNoaEnabled(s.m.NoaCompactionEnabled) // experimental: noa context compaction (read per run)
 	s.llmProv = prov
 	s.llmCfg = cfg
@@ -557,6 +574,7 @@ func (s *Server) loadProfileConfig(id int64) (agent.Config, bool) {
 	}
 	cfg := agent.ConfigFrom(p.Format, p.Model, p.BaseURL, p.APIKey, p.Proxy)
 	s.applyChatGPTAuth(&cfg, p.Format)
+	s.applyChatGPTProfileAuth(&cfg, p)
 	cfg.RatePerSecond, cfg.RatePerMinute = p.RatePerSecond, p.RatePerMinute
 	cfg.ContextWindowK = p.ContextWindowK
 	cfg.ThinkingType = p.ThinkingType
@@ -642,7 +660,7 @@ func (s *Server) providerForProfile(id int64) (llm.Provider, agent.Config, bool)
 	}
 	// Wrap with recorder, tagged with this profile's name.
 	if p, _ := s.m.pg.ProfileByID(id); p != nil {
-		prov = llmrec.Wrap(prov, s.m.PG(), cfg.Model, p.Name, cfg.ThinkingType, cfg.ReasoningEffort, s.m.LLMRecordEnabled)
+		prov = llmrec.Wrap(prov, s.m.PG(), cfg.Model, p.Name, cfg.ThinkingType, cfg.ReasoningEffort, s.m.LLMRecordEnabled, p)
 		prov = bindSideProvider(prov, cfg, id, p.Name)
 	}
 	s.provCacheMu.Lock()
@@ -680,6 +698,7 @@ func (s *Server) chatAgentForProfile(id int64) *agent.ChatAgent {
 	ca.SetGuard(s.chatGuard())
 	ca.SetNonStreaming(nonStreamingResolver(cfg))
 	ca.SetMaxTokens(maxTokensResolver(cfg))
+	ca.SetCompactionConfigResolver(compactionConfigResolver(cfg))
 	ca.SetNoaEnabled(s.m.NoaCompactionEnabled) // experimental: noa context compaction (read per run)
 	s.profMu.Lock()
 	if ex := s.profChatAgents[id]; ex != nil { // lost the race → keep the winner
@@ -740,6 +759,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("PATCH /api/task-templates/{id}", s.pgUpdateTaskTemplate)
 	mux.HandleFunc("DELETE /api/task-templates/{id}", s.pgDeleteTaskTemplate)
 	mux.HandleFunc("GET /api/tasks/{id}", s.getTask)
+	mux.HandleFunc("GET /api/tasks/{id}/analysis-export", s.exportTaskAnalysis)
 	mux.HandleFunc("GET /api/tasks/{id}/outcome", s.taskOutcome)
 	mux.HandleFunc("GET /api/tasks/{id}/lessons", s.taskLessons)
 	mux.HandleFunc("POST /api/tasks/{id}/lessons/extract", s.extractTaskLessons)
@@ -811,6 +831,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/llm/test", s.testLLM)
 	mux.HandleFunc("POST /api/llm/chatgpt-check", s.startChatGPTCheck)
 	mux.HandleFunc("GET /api/llm/chatgpt-check", s.savedChatGPTConnection)
+	mux.HandleFunc("GET /api/llm/chatgpt-check/accounts", s.listChatGPTAccounts)
 	mux.HandleFunc("GET /api/llm/chatgpt-check/{id}", s.chatGPTCheckStatus)
 	mux.HandleFunc("POST /api/llm/chatgpt-check/test", s.testChatGPTModel)
 
@@ -872,6 +893,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/llm/records", s.pgListLLMRecords)
 	mux.HandleFunc("DELETE /api/llm/records", s.pgDeleteLLMRecords)
 	mux.HandleFunc("GET /api/llm/records/tasks", s.pgLLMTasks)
+	mux.HandleFunc("GET /api/llm/records/conversations", s.pgLLMConversations)
 	mux.HandleFunc("GET /api/llm/records/by-model", s.pgTokenByModel) // aggregate this task's token usage by model
 	mux.HandleFunc("GET /api/llm/records/{id}", s.pgGetLLMRecord)
 	mux.HandleFunc("GET /api/settings", s.getSettings)
@@ -1484,6 +1506,7 @@ func (s *Server) testLLM(w http.ResponseWriter, r *http.Request) {
 		SessionHeaderKey string  `json:"session_header_key"` // non-empty = the test also sends this custom session header, with a one-off random session id as the value
 		UserAgent        string  `json:"user_agent"`         // non-empty = the test overrides the User-Agent header with this value (mirrors production)
 		AccessProgram    *string `json:"access_program"`     // ChatGPT OAuth Daybreak access program; nil = use stored profile value
+		ChatGPTAccountID string  `json:"chatgpt_account_id"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, 400, err.Error())
@@ -1527,10 +1550,18 @@ func (s *Server) testLLM(w http.ResponseWriter, r *http.Request) {
 			ap := stored.AccessProgram
 			req.AccessProgram = &ap
 		}
+		if req.ChatGPTAccountID == "" {
+			req.ChatGPTAccountID = stored.ChatGPTAccountID
+		}
 	}
 	cfg := agent.ConfigFrom(req.Provider, req.Model, req.BaseURL, req.APIKey, req.Proxy)
 	// ChatGPT profiles authenticate with the rotating OAuth token, not a static key.
 	s.applyChatGPTAuth(&cfg, string(cfg.Format))
+	if cfg.Format == agent.FormatChatGPT {
+		if store := s.chatGPTCheck.accountStore(req.ChatGPTAccountID); store != nil {
+			cfg.TokenSource = store.AccessToken
+		}
+	}
 	// mirror production: send the SAME thinking params so a provider that rejects the
 	// reasoning_effort/thinking field fails the test too (no false "test ok, run 400").
 	cfg.ThinkingType = req.ThinkingType
@@ -4171,7 +4202,7 @@ func (s *Server) fallbackChat(t *Task, msg string) string {
 	case strings.HasPrefix(m, "hint") || strings.HasPrefix(lower, "hint"):
 		text := strings.TrimSpace(strings.TrimPrefix(strings.TrimPrefix(m, "hint"), "hint"))
 		_, _ = t.Store.AddNode(db.KindHint, map[string]any{"text": text}, 0, "active", "human", nil)
-		return "Hint recorded; the planner will read it next time: " + text
+		return "Hint recorded; the main agent will read it next time: " + text
 	default:
 		assetCounts, _ := s.m.Assets().CountsByType()
 		assets := 0
@@ -4180,7 +4211,7 @@ func (s *Server) fallbackChat(t *Task, msg string) string {
 		}
 		fnd, _ := t.Store.ListByKind(db.KindFinding, 1000)
 		fr, _ := t.Store.Frontier(1000)
-		return fmt.Sprintf("(rule mode, no LLM configured) Current situation: assets %d, open intents %d, confirmed findings %d.\nAvailable commands: \"intent ...\" injects an intent, \"hint ...\" leaves the planner a hint.", assets, len(fr), len(fnd))
+		return fmt.Sprintf("(rule mode, no LLM configured) Current situation: assets %d, open intents %d, confirmed findings %d.\nAvailable commands: \"intent ...\" injects an intent, \"hint ...\" leaves the main agent a hint.", assets, len(fr), len(fnd))
 	}
 }
 

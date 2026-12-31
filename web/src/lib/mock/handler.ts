@@ -2253,14 +2253,49 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
   }
 
   // ── LLM ──
-  if (path === "/llm/records" && m === "GET") return { records: mockLLMRecords, total: mockLLMRecords.length };
-  if (path === "/llm/records" && m === "DELETE") return { deleted: 0 };
+  if (path === "/llm/records" && m === "GET") {
+    const filtered = mockLLMRecords.filter((record) =>
+      (!q.get("task") || record.task_id === q.get("task")) &&
+      (!q.get("conversation") || (!record.task_id && record.session_id === q.get("conversation"))) &&
+      (!q.get("model") || record.model === q.get("model")) &&
+      (!q.get("session") || record.session_id.toLowerCase().includes(q.get("session")!.toLowerCase()))
+    );
+    const page = Math.max(0, Number(q.get("page") ?? 0));
+    const size = Math.max(1, Number(q.get("size") ?? 50));
+    return { records: filtered.slice(page * size, (page + 1) * size), total: filtered.length };
+  }
+  if (path === "/llm/records" && m === "DELETE") {
+    const task = q.get("task");
+    const conversation = q.get("conversation");
+    let deleted = 0;
+    for (let i = mockLLMRecords.length - 1; i >= 0; i--) {
+      const record = mockLLMRecords[i];
+      if ((task && record.task_id === task) || (conversation && !record.task_id && record.session_id === conversation)) {
+        mockLLMRecords.splice(i, 1);
+        deleted++;
+      }
+    }
+    return { deleted };
+  }
   if (path === "/llm/records/tasks") {
     const counts = new Map<string, number>();
     for (const record of mockLLMRecords) {
       if (record.task_id) counts.set(record.task_id, (counts.get(record.task_id) ?? 0) + 1);
     }
     return { tasks: [...counts].map(([task_id, count]) => ({ task_id, count })) };
+  }
+  if (path === "/llm/records/conversations") {
+    const counts = new Map<string, number>();
+    for (const record of mockLLMRecords) {
+      if (!record.task_id && /^conv-\d+$/.test(record.session_id)) {
+        counts.set(record.session_id, (counts.get(record.session_id) ?? 0) + 1);
+      }
+    }
+    return { conversations: [...counts].map(([session_id, count]) => ({
+      session_id,
+      title: mockConversations.find((c) => `conv-${c.id}` === session_id)?.title ?? "",
+      count,
+    })) };
   }
   if (seg[0] === "llm" && seg[1] === "records" && seg.length === 3 && m === "GET") {
     return D.llmRecordDetail(Number(seg[2]), mockLLMRecords);

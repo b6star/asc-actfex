@@ -71,10 +71,12 @@ func WithUsageSink(ctx context.Context, sink func(llm.Usage)) context.Context {
 
 // Recorder wraps an llm.Provider and records every completion call.
 type Recorder struct {
-	inner llm.Provider
-	pg    *db.DB
-	model string // model name (from config, not in CompletionRequest)
-	prof  string // LLM profile name (from llm_profiles)
+	inner     llm.Provider
+	pg        *db.DB
+	model     string // model name (from config, not in CompletionRequest)
+	prof      string // LLM profile name (from llm_profiles)
+	profileID int64
+	accountID string
 	// thinkingType / reasoningEffort are the config-level thinking params (thinking
 	// toggle / thinking effort). norma's buildBody() injects them from the provider
 	// config into the actual HTTP body; they never appear on CompletionRequest, so
@@ -88,11 +90,21 @@ type Recorder struct {
 // profName is the LLM profile name (e.g. "default"); may be empty. thinkingType /
 // reasoningEffort are the config-level thinking params actually sent to the API
 // (empty = not sent). A nil enabled predicate records unconditionally.
-func Wrap(inner llm.Provider, pg *db.DB, model, profName, thinkingType, reasoningEffort string, enabled func() bool) *Recorder {
-	return &Recorder{
+func Wrap(inner llm.Provider, pg *db.DB, model, profName, thinkingType, reasoningEffort string, enabled func() bool, profile ...*db.LLMProfile) *Recorder {
+	r := &Recorder{
 		inner: inner, pg: pg, model: model, prof: profName,
 		thinkingType: thinkingType, reasoningEffort: reasoningEffort, enabled: enabled,
 	}
+	if len(profile) > 0 && profile[0] != nil {
+		r.profileID = profile[0].ID
+		if profile[0].Format == "chatgpt" {
+			r.accountID = profile[0].ChatGPTAccountID
+			if r.accountID == "" {
+				r.accountID = "default"
+			}
+		}
+	}
+	return r
 }
 
 // parseSession extracts task id and worker role from session strings like
@@ -293,6 +305,8 @@ func (r *Recorder) recordUsage(ctx context.Context, taskID string, expID int64, 
 		Worker:        worker,
 		Model:         r.model,
 		ProfileName:   r.prof,
+		ProfileID:     r.profileID,
+		AccountID:     r.accountID,
 		LatencyMs:     latencyMs,
 		InputTokens:   usage.InputTokens,
 		OutputTokens:  usage.OutputTokens,

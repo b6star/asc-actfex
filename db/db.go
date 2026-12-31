@@ -226,10 +226,6 @@ var builtinAgents = []builtinAgent{
 		// longer defined in each agent's catalog, otherwise withGlobalVars would
 		// collide with the global entry when appending.
 	}, false, nil},
-	{"planner", "Planner", "planner", "Reads the posture, judges goals, and only adds exploration intents when there is a genuinely uncovered new direction (one planning loop per task).", []promptVar{
-		{"Goal", "Overall task goal", "Gain admin access to example.com", "exploration"},
-		{"AssetSummary", "Asset count/type distribution summary (optional)", "domain:3 ip:5 site:2", "distilled"},
-	}, false, nil},
 	{"mainagent", "Main", "main", "Human-machine interface: observes progress and turns human intent into hints or high-priority intents.", []promptVar{
 		{"Goal", "Current task goal", "Gain admin access to example.com", "exploration"},
 		{"AssetSummary", "Initial posture summary (optional)", "domain:3 ip:5", "distilled"},
@@ -239,13 +235,6 @@ var builtinAgents = []builtinAgent{
 		{"ProxyAddr", "Recorded proxy address (drives the if/else dual wording)", "127.0.0.1:8080", "runtime"},
 		{"WorkerName", "Worker self-identifier (optional)", "worker-1", "runtime"},
 	}, false, nil},
-	// Auto: built-in "platform operations" agent. Does not join the pentest
-	// orchestration loop; driven from the chat page, operates the platform with tools.
-	{"auto", "Auto", "assistant", "Platform operations assistant: manages tasks (create/view/pause/hint) and assets with tools, and can create/modify skills, custom tools, and MCP.", nil, false, nil},
-	// Pentest: built-in "solo pentest" agent. Driven from the chat page, it walks the
-	// full pentest chain alone from recon to wrap-up, planning, executing and
-	// verifying by itself. Interactive shell is on by default.
-	{"pentest", "Penetration Testing", "assistant", "Solo pentest agent: single-handedly walks the full chain from recon → attack surface → deep exploitation → verification → wrap-up, with its own planning, execution, and adversarial verification.", nil, true, intp(0)},
 }
 
 // seedBuiltins inserts the fixed built-in agents and their variable catalog (idempotent).

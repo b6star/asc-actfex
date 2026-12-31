@@ -4,8 +4,9 @@ import { useCallback, useEffect, useRef, useState } from "react";
 
 import { toast } from "sonner";
 
-import { sseUrl } from "@/lib/api";
+import { api, sseUrl } from "@/lib/api";
 import { isBtwCommand, type SideExchange, type SideHistory, sideAPI } from "@/lib/side-questions";
+import type { LLMProfile } from "@/lib/types";
 
 // crypto.randomUUID is only available in secure contexts (https/localhost); it degrades when accessed via IP+http.
 function newSideRequestID(): string {
@@ -28,6 +29,8 @@ export function useSideQuestions(parent: string | null) {
   const [open, setOpen] = useState(false);
   const [items, setItems] = useState<SideExchange[]>([]);
   const [snapshot, setSnapshot] = useState<SideHistory["snapshot"]>(null);
+  const [profiles, setProfiles] = useState<LLMProfile[]>([]);
+  const [profileId, setProfileId] = useState<number | null>(null);
   const [draft, setDraft] = useState("");
   const [busy, setBusy] = useState(false);
   const [loading, setLoading] = useState(false);
@@ -42,6 +45,11 @@ export function useSideQuestions(parent: string | null) {
   const accepted = useRef<{ id: string; question: string } | null>(null);
   const running = current ? items.find((item) => item.status === "running") : undefined;
   const runningID = running?.id;
+
+  useEffect(() => {
+    if (!open) return;
+    void api.llmProfiles().then(setProfiles).catch(() => {});
+  }, [open]);
 
   const restoreFailedDraft = useCallback((incoming: SideExchange[]) => {
     const pending = accepted.current;
@@ -79,6 +87,12 @@ export function useSideQuestions(parent: string | null) {
   useEffect(() => {
     epoch.current++;
     setStateParent(parent);
+    try {
+      const saved = parent ? localStorage.getItem(`side-question-model:${parent}`) : null;
+      setProfileId(saved && Number(saved) > 0 ? Number(saved) : null);
+    } catch {
+      setProfileId(null);
+    }
     setItems([]);
     setSnapshot(null);
     setNextCursor(0);
@@ -159,7 +173,7 @@ export function useSideQuestions(parent: string | null) {
     setOpen(true);
     if (retry.current?.question !== question) retry.current = { question, id: newSideRequestID() };
     try {
-      const item = await sideAPI.ask(parent, question, retry.current.id);
+      const item = await sideAPI.ask(parent, question, retry.current.id, profileId);
       if (version !== epoch.current) return;
       setItems((old) => merge(old, [item]));
       accepted.current = { id: item.id, question };
@@ -231,6 +245,20 @@ export function useSideQuestions(parent: string | null) {
     setOpen,
     items: current ? items : [],
     snapshot: current ? snapshot : null,
+    profiles,
+    profileId,
+    setProfileId: (id: number | null) => {
+      retry.current = null;
+      setProfileId(id);
+      if (parent) {
+        try {
+          if (id == null) localStorage.removeItem(`side-question-model:${parent}`);
+          else localStorage.setItem(`side-question-model:${parent}`, String(id));
+        } catch {
+          // Browser storage is optional; the selection still works in this tab.
+        }
+      }
+    },
     draft: current ? draft : "",
     setDraft,
     busy: current && busy,

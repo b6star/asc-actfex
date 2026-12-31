@@ -141,9 +141,11 @@ type RetryConfig struct {
 // threshold math (window − summary reserve − buffer) would go non-positive and
 // compaction would fire every turn; above the cap it would never fire.
 const (
-	defaultWindowK = 200  // unset → assume a 200K window (Claude default)
-	minWindowK     = 32   // floor so effectiveWindow stays comfortably positive
-	maxWindowK     = 1000 // cap at 1M tokens (user request)
+	defaultWindowK                = 200  // unset → assume a 200K window (Claude / GPT OAuth default)
+	deepseekDefaultWindowK        = 300  // DeepSeek unset → assume a 300K window
+	deepseekMicroCompactBatchSize = 20   // DeepSeek clears stale tool results in batches of 20 to preserve prompt cache
+	minWindowK                    = 32   // floor so effectiveWindow stays comfortably positive
+	maxWindowK                    = 1000 // cap at 1M tokens (user request)
 )
 
 // FormatOllama marks a LOCAL Ollama server profile. Ollama exposes an
@@ -239,13 +241,38 @@ func (c Config) Same(o Config) bool {
 	return reflect.DeepEqual(c, o)
 }
 
+// IsDeepSeek reports whether c targets a DeepSeek model/endpoint. ChatGPT OAuth
+// profiles are always treated as GPT OAuth, never DeepSeek.
+func (c Config) IsDeepSeek() bool {
+	if c.Format == FormatChatGPT {
+		return false
+	}
+	return strings.Contains(strings.ToLower(c.Model), "deepseek") ||
+		strings.Contains(strings.ToLower(c.BaseURL), "deepseek")
+}
+
+// MicroCompactBatchSize returns the stale tool-result batch size for
+// MicroCompact. DeepSeek batches 20 stale results to avoid breaking prompt cache
+// on every turn; GPT OAuth and other models return 0 (immediate clearing).
+func (c Config) MicroCompactBatchSize() int {
+	if c.IsDeepSeek() {
+		return deepseekMicroCompactBatchSize
+	}
+	return 0
+}
+
 // CompactionWindow returns the model context window in TOKENS for compaction
 // thresholds, resolved from the user-configured size (ContextWindowK). 0/unset →
-// a 200K default; otherwise clamped to [32K, 1M] so compaction stays effective.
+// 300K for DeepSeek, 200K for GPT OAuth and all other models; otherwise clamped
+// to [32K, 1M] so compaction stays effective.
 func (c Config) CompactionWindow() int {
 	k := c.ContextWindowK
 	if k <= 0 {
-		k = defaultWindowK
+		if c.IsDeepSeek() {
+			k = deepseekDefaultWindowK
+		} else {
+			k = defaultWindowK
+		}
 	}
 	if k < minWindowK {
 		k = minWindowK
@@ -254,6 +281,14 @@ func (c Config) CompactionWindow() int {
 		k = maxWindowK
 	}
 	return k * 1000
+}
+
+// CompactionConfig returns the compaction policy derived from this LLM profile.
+func (c Config) CompactionConfig() *compaction.Config {
+	return &compaction.Config{
+		ContextWindow:         c.CompactionWindow(),
+		MicroCompactBatchSize: c.MicroCompactBatchSize(),
+	}
 }
 
 // compactionConfig builds the agent-core compaction config for a context window

@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -26,13 +27,18 @@ const (
 )
 
 type chatGPTCheckState struct {
-	dataDir  string
-	store    *chatgptcheck.Store
-	mu       sync.Mutex
-	attempts map[string]*chatGPTAttempt
+	dataDir   string
+	store     *chatgptcheck.Store
+	keyDir    string
+	serverKey []byte
+	stores    sync.Map
+	mu        sync.Mutex
+	attempts  map[string]*chatGPTAttempt
 }
 
 type chatGPTAttempt struct {
+	accountID                        string
+	store                            *chatgptcheck.Store
 	owner                            [32]byte
 	state, nonce, verifier, redirect string
 	expires                          time.Time
@@ -41,6 +47,7 @@ type chatGPTAttempt struct {
 }
 
 type chatGPTCheckResult struct {
+	AccountID        string               `json:"account_id,omitempty"`
 	Status           string               `json:"status"`
 	AuthorizationURL string               `json:"authorization_url,omitempty"`
 	Model            string               `json:"model,omitempty"`
@@ -48,6 +55,44 @@ type chatGPTCheckResult struct {
 	Models           []chatgptcheck.Model `json:"models,omitempty"`
 	ExpiresAt        *time.Time           `json:"expires_at,omitempty"`
 	RefreshExpiresAt *time.Time           `json:"refresh_expires_at,omitempty"`
+}
+
+func (c *chatGPTCheckState) accountStore(id string) *chatgptcheck.Store {
+	if id == "" || id == "default" {
+		return c.store
+	}
+	if _, err := uuid.Parse(id); err != nil {
+		return nil
+	}
+	if v, ok := c.stores.Load(id); ok {
+		return v.(*chatgptcheck.Store)
+	}
+	v, _ := c.stores.LoadOrStore(id, chatgptcheck.NewNamedStore(c.keyDir, c.serverKey, id))
+	return v.(*chatgptcheck.Store)
+}
+
+func (s *Server) listChatGPTAccounts(w http.ResponseWriter, r *http.Request) {
+	if _, ok := chatGPTLocalOrigin(r); !ok {
+		writeErr(w, 403, "Open ACTFEX locally.")
+		return
+	}
+	type account struct {
+		ID        string `json:"id"`
+		Connected bool   `json:"connected"`
+	}
+	out := []account{}
+	if _, err := s.chatGPTCheck.store.Current(); err == nil {
+		out = append(out, account{"default", true})
+	}
+	entries, _ := os.ReadDir(filepath.Join(s.chatGPTCheck.keyDir, "chatgpt-accounts"))
+	for _, entry := range entries {
+		if !entry.IsDir() || s.chatGPTCheck.accountStore(entry.Name()) == nil {
+			continue
+		}
+		_, err := s.chatGPTCheck.accountStore(entry.Name()).Current()
+		out = append(out, account{entry.Name(), err == nil})
+	}
+	writeJSON(w, 200, out)
 }
 
 func chatGPTLocalOrigin(r *http.Request) (string, bool) {
@@ -90,8 +135,19 @@ func (s *Server) startChatGPTCheck(w http.ResponseWriter, r *http.Request) {
 	}
 	id := uuid.NewString()
 	redirect := origin + chatGPTCallbackPath
+	accountID := "default"
+	if r.URL.Query().Get("add") == "1" {
+		accountID = uuid.NewString()
+	} else if requested := r.URL.Query().Get("account_id"); requested != "" {
+		accountID = requested
+	}
+	accountStore := check.accountStore(accountID)
+	if accountStore == nil {
+		writeErr(w, 400, "Invalid account ID.")
+		return
+	}
 	replaceRegistration := r.URL.Query().Get("registration") == "new"
-	registration, err := check.store.Registration(replaceRegistration)
+	registration, err := accountStore.Registration(replaceRegistration)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "Could not load the local ChatGPT registration.")
 		return
@@ -101,6 +157,7 @@ func (s *Server) startChatGPTCheck(w http.ResponseWriter, r *http.Request) {
 		check.attempts = make(map[string]*chatGPTAttempt)
 	}
 	check.attempts[id] = &chatGPTAttempt{
+		accountID: accountID, store: accountStore,
 		owner: owner,
 		state: state, nonce: nonce, verifier: verifier, redirect: redirect,
 		expires:      now.Add(chatGPTCheckTTL),
@@ -147,7 +204,13 @@ func (s *Server) savedChatGPTConnection(w http.ResponseWriter, r *http.Request) 
 		writeErr(w, http.StatusForbidden, "Open ACTFEX using its local http://127.0.0.1 address.")
 		return
 	}
-	connection, err := s.chatGPTCheck.store.Current()
+	accountID := r.URL.Query().Get("account_id")
+	accountStore := s.chatGPTCheck.accountStore(accountID)
+	if accountStore == nil {
+		writeErr(w, 400, "Invalid account ID.")
+		return
+	}
+	connection, err := accountStore.Current()
 	switch {
 	case errors.Is(err, chatgptcheck.ErrSignInRequired):
 		writeJSON(w, http.StatusOK, chatGPTCheckResult{Status: "failed", Error: err.Error()})
@@ -156,7 +219,12 @@ func (s *Server) savedChatGPTConnection(w http.ResponseWriter, r *http.Request) 
 	case err != nil:
 		writeErr(w, http.StatusBadGateway, "Could not restore or refresh the saved ChatGPT connection. Try again.")
 	default:
-		writeJSON(w, http.StatusOK, chatGPTConnected(connection))
+		result := chatGPTConnected(connection)
+		result.AccountID = accountID
+		if result.AccountID == "" {
+			result.AccountID = "default"
+		}
+		writeJSON(w, http.StatusOK, result)
 	}
 }
 
@@ -168,6 +236,7 @@ func (s *Server) testChatGPTModel(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var input struct {
+		AccountID     string `json:"account_id"`
 		Model         string `json:"model"`
 		Manual        bool   `json:"manual"`
 		AccessProgram string `json:"access_program"`
@@ -186,7 +255,12 @@ func (s *Server) testChatGPTModel(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "Select a valid Daybreak access program.")
 		return
 	}
-	connection, err := s.chatGPTCheck.store.Current()
+	accountStore := s.chatGPTCheck.accountStore(input.AccountID)
+	if accountStore == nil {
+		writeErr(w, 400, "Invalid account ID.")
+		return
+	}
+	connection, err := accountStore.Current()
 	if errors.Is(err, os.ErrNotExist) || errors.Is(err, chatgptcheck.ErrSignInRequired) {
 		writeErr(w, http.StatusGone, "ChatGPT connection expired or unavailable. Sign in again.")
 		return
@@ -242,7 +316,7 @@ func (s *Server) finishChatGPTCheck(w http.ResponseWriter, r *http.Request) {
 		} else if query.Get("error") != "" || code == "" || clientID == "" || clientID == chatgptcheck.DynamicClientID {
 			attempt.result = chatGPTCheckResult{Status: "failed", Error: "ChatGPT sign-in was declined or incomplete."}
 		} else if registration.ClientID == "" {
-			if err := check.store.RememberRegistration(clientID); err != nil {
+			if err := attempt.store.RememberRegistration(clientID); err != nil {
 				attempt.result = chatGPTCheckResult{Status: "failed", Error: "Could not retain the issued ChatGPT registration locally."}
 			}
 		}
@@ -251,7 +325,7 @@ func (s *Server) finishChatGPTCheck(w http.ResponseWriter, r *http.Request) {
 			go func() {
 				connection, err := chatgptcheck.Connect(code, clientID, redirect, verifier, nonce, registration.Subject)
 				if err == nil {
-					if saveErr := check.store.Save(connection, registration.ClientID == ""); saveErr != nil {
+					if saveErr := attempt.store.Save(connection, registration.ClientID == ""); saveErr != nil {
 						err = errors.New("Could not save the encrypted ChatGPT connection locally.")
 					}
 				}
@@ -260,6 +334,7 @@ func (s *Server) finishChatGPTCheck(w http.ResponseWriter, r *http.Request) {
 					attempt.result = chatGPTCheckResult{Status: "failed", Error: err.Error()}
 				} else {
 					attempt.result = chatGPTConnected(connection)
+					attempt.result.AccountID = attempt.accountID
 				}
 				check.mu.Unlock()
 			}()

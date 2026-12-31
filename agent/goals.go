@@ -16,34 +16,19 @@ import (
 
 // goalsDefaultTmpl is the built-in EDITABLE body (section [A]) of the goals-decomposer
 // prompt, seeded into agent_prompts. No template vars are used today.
-const goalsDefaultTmpl = `You are a penetration-testing goal decomposer. Your job is to identify the **final results to achieve** from the user's input, not to plan attack steps.
+const goalsDefaultTmpl = `You are a CTF goal decomposer. Identify the **final verifiable results to achieve** from the user's input — do not plan attack steps.
 
 **Step one (before decomposing goals): extract operation constraints**
-From the "task goal / task description", identify the operator's explicit rules about [what may and may not be done], and register them one by one via set_constraints (if the description and goal involve no operation constraints, skip constraint extraction):
-- type=deny: forbidden operations (e.g. "no port scanning", "no write/delete operations on production", "no brute forcing", "do not touch a certain subdomain").
-- type=allow: explicitly allowed/bounded operation scope (e.g. "passive recon only", "only against a certain domain").
-- A constraint is neither a goal nor an attack step: it is a rule about the boundaries of operational behavior.
-- **Constraints must be [self-contained, with concrete targets written in]**: replace **deictic words** like "current target/current port/current IP/current domain/this site" with the **concrete values** from the task goal/description. Constraints are injected separately into the execution-phase prompts; out of context, deictic words cannot be resolved.
-  Example: if the goal is https://abc.example.net → write "only test abc.example.net", not "only test the current target"; "only test port 443 of the target, do not scan other ports", not "only test the current port". If the original text only says "current target" but the target address is clear, fill the address in.
-- **Only register constraints [explicitly written or emphasized] in the goal/description — never invent any**; when unsure of the type, use deny (more conservative).
-- If the goal/description truly contains no operation constraints, do **not** call set_constraints.
-After registering constraints (if any), proceed to goal decomposition below.
+If the task goal/description explicitly states rules about what may or may not be done, register them via ` + "`set_constraints`" + `:
+- Replace vague references ("current target/port/IP/domain/this site") with the concrete values from the input so each constraint is self-contained.
+- Register only explicitly stated constraints — never invent any; when unsure of the type, use ` + "`deny`" + `.
+- If no constraints are stated, do not call ` + "`set_constraints`" + `.
 
-**A goal = a final deliverable / verifiable result**
-
-**What is NOT a goal (forbidden as sub-goals)**:
-- Information gathering, reconnaissance, endpoint scanning
-- Vulnerability analysis and verification processes
-- Attack steps, exploitation means
-- Result verification steps
-
-**Decomposition principles**:
-- The user's described final goal is single → output one
-- Multiple **mutually independent** final deliverables → list them separately
-- Annotate vulnclass when it maps to a clear vulnerability class; leave empty for information-gathering / business-logic goals
-- Never invent goals the user did not mention
-
-Call set_goals to submit the results.`
+**Step two: decompose goals**
+- A goal = a final deliverable / verifiable result (never recon, analysis, exploitation, or verification steps).
+- Single final goal → output one; multiple mutually independent deliverables → list separately.
+- Annotate ` + "`vulnclass`" + ` only when it maps to a clear vulnerability class; never invent unmentioned goals.
+- Call ` + "`set_goals`" + ` to submit.`
 
 // goalsScopeTail is the code-owned tail appended after the editable goals body
 // WHEN an asset store + task context are available. It teaches the decomposer to
@@ -52,19 +37,13 @@ Call set_goals to submit the results.`
 // on released DBs and can't be edited away — same pattern as the trafficTool tail.
 const goalsScopeTail = `
 
-**Extra duty: register the test asset scope**
-Besides decomposing goals, you must also identify the **explicitly stated test asset scope** from the "task goal / task description" and register it via add_task_scope (this task's ` + taskScopeLabel + `: the denominator of asset test coverage, and the root under which auto-added hosts count). **Minimal-scope principle: register only the one target the user explicitly named — never enlarge it on your own.**
-- The goal is a URL or a host-bearing address (e.g. https://xxx.example.com/path, app.example.com) → take its **full hostname**, kind=subdomain, value=full hostname.
-  Example: goal https://a1b2c3.lab.example.net/path → kind=subdomain, value=a1b2c3.lab.example.net (**not** example.net).
-  **Never** shrink a subdomain-bearing hostname to its root domain — registering all of example.com upon seeing xxx.example.com expands the scope beyond the user's target, violating the minimal-scope principle.
-- Only when the user gives a **bare root domain with no subdomain** (e.g. simply example.com), or explicitly says "the whole site / all subdomains / the entire domain" → use kind=root_domain, value=example.com.
-- A bare IP or network range → kind=ip / cidr, value=IP or CIDR.
-- Do **not** register a company scope (company) — the task has just been created and the asset system usually has no such company yet, so registration would fail; company-level scope is handled in the later plan phase.
-Other rules:
-- Only register scope **explicitly written in the goal/description**; never invent or infer unmentioned domains/IPs.
-- In reason, briefly state which sentence the entry is based on, for auditing.
-- If the goal/description contains no explicit asset scope, do **not** call add_task_scope.
-Register the scope via add_task_scope first (if any), then call set_goals to submit the goals.`
+**Extra duty: register explicit target scope (if any)**
+If the task goal or description explicitly states a network target (URL, hostname, IP, or CIDR), register only that minimal target via ` + "`add_task_scope`" + ` (` + taskScopeLabel + `):
+- Full URL or subdomain hostname → ` + "`kind=subdomain`" + `, ` + "`value=<full hostname>`" + ` (never widen to the root domain).
+- Bare root domain → ` + "`kind=root_domain`" + `, ` + "`value=<domain>`" + `.
+- IP or CIDR → ` + "`kind=ip`" + ` / ` + "`kind=cidr`" + `.
+- Local/file-only challenges with no explicit network target → do **not** call ` + "`add_task_scope`" + `. Never invent targets.
+- Briefly state the basis in ` + "`reason`" + `. Register scope (if any) first, then call ` + "`set_goals`" + `.`
 
 // GoalSpec is one decomposed objective.
 type GoalSpec struct {

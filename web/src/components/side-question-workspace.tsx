@@ -22,6 +22,7 @@ import { Drawer, DrawerContent, DrawerDescription, DrawerHeader, DrawerTitle } f
 import { Empty, EmptyDescription, EmptyHeader, EmptyTitle } from "@/components/ui/empty";
 import { InputGroup, InputGroupAddon, InputGroupButton, InputGroupTextarea } from "@/components/ui/input-group";
 import { ResizableHandle, ResizablePanel, ResizablePanelGroup } from "@/components/ui/resizable";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Skeleton } from "@/components/ui/skeleton";
 import { useIsMobile } from "@/hooks/use-mobile";
 import type { SideQuestions } from "@/hooks/use-side-questions";
@@ -91,12 +92,28 @@ function SidePanel({
       <div className="border-b px-3 py-2 text-muted-foreground text-xs">
         {side.snapshot ? (
           <>
-            <p>{side.snapshot.model.model}</p>
             <p>Context updated {new Date(side.snapshot.captured_at).toLocaleString("en-US")}</p>
           </>
         ) : (
           "Ask anytime after the main agent's first run"
         )}
+      </div>
+      <div className="border-b px-3 py-2">
+        <Select
+          value={side.profileId == null ? "default" : String(side.profileId)}
+          onValueChange={(value) => side.setProfileId(value === "default" ? null : Number(value))}
+          disabled={side.busy || !!side.running}
+        >
+          <SelectTrigger aria-label="Side question model" className="w-full">
+            <SelectValue placeholder="Select a model" />
+          </SelectTrigger>
+          <SelectContent>
+            <SelectItem value="default">Default ({side.profiles.find((p) => p.is_default)?.name ?? side.snapshot?.model.name ?? "active model"})</SelectItem>
+            {side.profiles.map((profile) => (
+              <SelectItem key={profile.id} value={String(profile.id)}>{profile.name} · {profile.model}</SelectItem>
+            ))}
+          </SelectContent>
+        </Select>
       </div>
       <div
         ref={viewport}
@@ -154,7 +171,7 @@ function SidePanel({
         </div>
       </div>
       <div className="shrink-0 border-t p-3">
-        {(side.error || side.snapshot?.reason) && (
+        {(side.error || (side.profileId == null && side.snapshot?.reason)) && (
           <Alert variant="destructive" className="mb-2">
             <AlertDescription>{side.error || side.snapshot?.reason}</AlertDescription>
           </Alert>
@@ -194,7 +211,7 @@ function SidePanel({
                 variant="default"
                 size="icon-xs"
                 onClick={() => void side.ask(side.draft)}
-                disabled={side.busy || !side.draft.trim() || !side.snapshot?.available}
+                disabled={side.busy || !side.draft.trim() || !side.snapshot || (side.profileId == null && !side.snapshot.available)}
                 aria-label="Send side question"
               >
                 <ArrowUpIcon />

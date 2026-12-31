@@ -193,7 +193,7 @@ func (s *Server) sideProvider(model sidequestion.Model) (llm.Provider, error) {
 		// Validate the persisted reference even if a previous provider is cached.
 		current, exists := s.loadProfileConfig(model.ProfileID)
 		if !exists || sideModel(current, model.ProfileID, model.Name).Identity != model.Identity {
-			return nil, errors.New("the model profile was deleted or changed; run the main Agent first to refresh the context")
+			return nil, errors.New("the selected model profile changed or was deleted; choose an available model and retry")
 		}
 		p, cfg, ok = s.providerForProfile(model.ProfileID)
 	} else {
@@ -202,9 +202,44 @@ func (s *Server) sideProvider(model sidequestion.Model) (llm.Provider, error) {
 		s.cfgMu.Unlock()
 	}
 	if !ok || p == nil || sideModel(cfg, model.ProfileID, model.Name).Identity != model.Identity {
-		return nil, errors.New("the model profile was deleted or changed; run the main Agent first to refresh the context")
+		return nil, errors.New("the selected model profile changed or was deleted; choose an available model and retry")
 	}
 	return p, nil
+}
+
+// resolveSideModel selects the model for this answer, independently of the
+// model that produced the main conversation checkpoint.
+func (s *Server) resolveSideModel(profileID *int64) (sidequestion.Model, llm.Provider, error) {
+	if profileID == nil {
+		active, err := s.m.pg.ActiveProfile()
+		if err != nil {
+			return sidequestion.Model{}, nil, err
+		}
+		if active != nil {
+			profileID = &active.ID
+		}
+	}
+	if profileID != nil {
+		profile, err := s.m.pg.ProfileByID(*profileID)
+		if err != nil {
+			return sidequestion.Model{}, nil, err
+		}
+		if profile == nil {
+			return sidequestion.Model{}, nil, errors.New("selected model profile is unavailable")
+		}
+		cfg, ok := s.loadProfileConfig(*profileID)
+		if !ok {
+			return sidequestion.Model{}, nil, errors.New("selected model profile is unavailable")
+		}
+		model := sideModel(cfg, *profileID, profile.Name)
+		provider, err := s.sideProvider(model)
+		return model, provider, err
+	}
+	s.cfgMu.Lock()
+	model := sideModel(s.llmCfg, 0, s.llmProf)
+	s.cfgMu.Unlock()
+	provider, err := s.sideProvider(model)
+	return model, provider, err
 }
 
 func (s *Server) sideParent(w http.ResponseWriter, r *http.Request, kind string) (sidequestion.Parent, bool) {
@@ -328,20 +363,21 @@ func (s *Server) handleSideQuestions(w http.ResponseWriter, r *http.Request, p s
 		}
 		var meta any
 		if snap != nil {
-			_, modelErr := s.sideProvider(snap.Model)
+			model, _, modelErr := s.resolveSideModel(nil)
 			reason := ""
 			if modelErr != nil {
 				reason = modelErr.Error()
 			}
-			meta = map[string]any{"captured_at": snap.CapturedAt, "model": snap.Model, "available": modelErr == nil, "reason": reason}
+			meta = map[string]any{"captured_at": snap.CapturedAt, "model": model, "available": modelErr == nil, "reason": reason}
 		}
 		writeJSON(w, 200, map[string]any{"items": items, "current": current, "next_cursor": next, "snapshot": meta})
 		return
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, 32<<10)
 	var in struct {
-		Question string `json:"question"`
-		ClientID string `json:"client_request_id"`
+		Question  string `json:"question"`
+		ClientID  string `json:"client_request_id"`
+		ProfileID *int64 `json:"profile_id"`
 	}
 	if json.NewDecoder(r.Body).Decode(&in) != nil {
 		writeErr(w, 400, "bad json")
@@ -373,7 +409,11 @@ func (s *Server) handleSideQuestions(w http.ResponseWriter, r *http.Request, p s
 		writeErr(w, 409, "no context snapshot yet; run the main Agent first")
 		return
 	}
-	provider, err := s.sideProvider(snap.Model)
+	if in.ProfileID != nil && *in.ProfileID <= 0 {
+		writeErr(w, 400, "profile_id must be positive")
+		return
+	}
+	model, provider, err := s.resolveSideModel(in.ProfileID)
 	if err != nil {
 		writeErr(w, 409, err.Error())
 		return
@@ -403,7 +443,15 @@ func (s *Server) handleSideQuestions(w http.ResponseWriter, r *http.Request, p s
 		writeErr(w, 500, err.Error())
 		return
 	}
-	e, created, err := s.m.pg.StartSideRequest(r.Context(), *snap, in.ClientID, in.Question)
+	answerSnapshot := *snap
+	answerSnapshot.Model = model
+	// The checkpoint supplies context, not the old model's generation settings.
+	answerSnapshot.Request.Tools = nil
+	answerSnapshot.Request.MaxTokens = 0
+	answerSnapshot.Request.Temperature = nil
+	answerSnapshot.Request.Stop = nil
+	answerSnapshot.Request.Thinking = ""
+	e, created, err := s.m.pg.StartSideRequest(r.Context(), answerSnapshot, in.ClientID, in.Question)
 	if err != nil {
 		writeErr(w, 409, err.Error())
 		return
@@ -413,7 +461,7 @@ func (s *Server) handleSideQuestions(w http.ResponseWriter, r *http.Request, p s
 		s.side.mu.Lock()
 		s.side.runs[e.ID] = sideRun{key: key, parent: p, cancel: cancel, done: make(chan struct{})}
 		s.side.mu.Unlock()
-		go s.runSide(ctx, cancel, *e, p, provider, *snap, agentQuestion)
+		go s.runSide(ctx, cancel, *e, p, provider, answerSnapshot, agentQuestion)
 	}
 	writeJSON(w, 202, e)
 }

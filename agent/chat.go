@@ -10,6 +10,7 @@ import (
 	"github.com/Autumn-27/artex/guard"
 	"github.com/Autumn-27/artex/intercept"
 	"github.com/Autumn-27/norma/agentcore"
+	"github.com/Autumn-27/norma/compaction"
 	"github.com/Autumn-27/norma/llm"
 	"github.com/Autumn-27/norma/permission"
 	actool "github.com/Autumn-27/norma/tool"
@@ -27,7 +28,8 @@ type ChatAgent struct {
 	model          string
 	workDir        string
 	tx             *transcript.Store
-	window         int
+	window          int
+	compactionCfgFn func() *compaction.Config // resolver: profile-aware compaction policy
 	proxyAddr      string
 	proxyCACert    string
 	webSearch      WebSearchOpts
@@ -39,6 +41,22 @@ type ChatAgent struct {
 
 func NewChatAgent(prov llm.Provider, model, workDir string, tx *transcript.Store, window int) *ChatAgent {
 	return &ChatAgent{prov: prov, model: model, workDir: workDir, tx: tx, window: window}
+}
+
+// SetCompactionConfigResolver wires a resolver returning the compaction policy
+// for the LLM profile backing this ChatAgent.
+func (c *ChatAgent) SetCompactionConfigResolver(fn func() *compaction.Config) {
+	c.compactionCfgFn = fn
+}
+
+func (c *ChatAgent) compactionConfig() *compaction.Config {
+	if c.compactionCfgFn != nil {
+		if cfg := c.compactionCfgFn(); cfg != nil {
+			cp := *cfg
+			return &cp
+		}
+	}
+	return compactionConfig(c.window)
 }
 
 // SetNonStreaming wires a resolver deciding whether chat runs use the
@@ -151,7 +169,7 @@ func (c *ChatAgent) Chat(ctx context.Context, agentKey, sessionID, message strin
 		WorkingDir:            sessionWorkDir,
 		MaxTurns:              maxTurns,
 		MaxDuration:           maxDuration,
-		Compaction:            compactionConfig(c.window),
+		Compaction:            c.compactionConfig(),
 		Todos:                 actool.NewTodoStore(),
 		// large tool output spills to cmd-output/ under the session dir.
 		// the truncation cap uses the SDK default (30000 chars of tool.Capture).

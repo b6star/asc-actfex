@@ -219,7 +219,7 @@ VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)`,
 }
 
 // ListLLMRecords returns paginated LLM records with optional filters.
-func (d *DB) ListLLMRecords(model, session, task string, page, size int) ([]LLMRecord, int, error) {
+func (d *DB) ListLLMRecords(model, session, task, conversation string, page, size int) ([]LLMRecord, int, error) {
 	if size <= 0 {
 		size = 50
 	}
@@ -244,6 +244,11 @@ func (d *DB) ListLLMRecords(model, session, task string, page, size int) ([]LLMR
 	if task != "" {
 		where += fmt.Sprintf(` AND COALESCE(task_id,'') = $%d`, argN)
 		args = append(args, task)
+		argN++
+	}
+	if conversation != "" {
+		where += fmt.Sprintf(` AND session_id = $%d AND COALESCE(task_id,'') = ''`, argN)
+		args = append(args, conversation)
 		argN++
 	}
 
@@ -312,6 +317,44 @@ WHERE COALESCE(task_id,'') <> '' GROUP BY task_id ORDER BY MAX(id) DESC`)
 		out = append(out, t)
 	}
 	return out, rows.Err()
+}
+
+// LLMConversation is a recorded ordinary chat, including chats whose source
+// conversation has since been deleted.
+type LLMConversation struct {
+	SessionID string `json:"session_id"`
+	Title     string `json:"title"`
+	Count     int    `json:"count"`
+}
+
+func (d *DB) LLMConversations() ([]LLMConversation, error) {
+	rows, err := d.Query(`SELECT r.session_id, COALESCE(c.title,''), COUNT(*)
+FROM llm_records r LEFT JOIN conversations c ON r.session_id = 'conv-' || c.id::text
+WHERE COALESCE(r.task_id,'') = '' AND r.session_id ~ '^conv-[0-9]+$'
+GROUP BY r.session_id, c.title ORDER BY MAX(r.id) DESC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []LLMConversation{}
+	for rows.Next() {
+		var c LLMConversation
+		if err := rows.Scan(&c.SessionID, &c.Title, &c.Count); err != nil {
+			return nil, err
+		}
+		out = append(out, c)
+	}
+	return out, rows.Err()
+}
+
+// DeleteLLMConversationRecords only removes the selected ordinary chat's
+// recorded model calls. It does not alter the conversation or token usage.
+func (d *DB) DeleteLLMConversationRecords(session string) (int64, error) {
+	res, err := d.Exec(`DELETE FROM llm_records WHERE session_id=$1 AND COALESCE(task_id,'')='' AND session_id ~ '^conv-[0-9]+$'`, session)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
 }
 
 // DeleteLLMRecords removes every LLM record for one exact task_id — the same

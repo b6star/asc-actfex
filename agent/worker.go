@@ -13,6 +13,7 @@ import (
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/intercept"
 	"github.com/Autumn-27/norma/agentcore"
+	"github.com/Autumn-27/norma/compaction"
 	"github.com/Autumn-27/norma/harness"
 	"github.com/Autumn-27/norma/llm"
 	"github.com/Autumn-27/norma/permission"
@@ -62,8 +63,9 @@ type Worker struct {
 	proxyCACert     string            // recording proxy's CA cert path (for WebFetch HTTPS verify)
 	webSearch       WebSearchOpts     // web_search tool backend selection (off by default)
 	tx              *transcript.Store // raw LLM conversation persistence (nil = off)
-	window          int               // context window in tokens (for compaction)
-	windowFn        func() int        // optional dynamic task-chain minimum
+	window          int                                  // context window in tokens (for compaction)
+	windowFn        func() int                           // optional dynamic task-chain minimum
+	compactionCfgFn func(context.Context) *compaction.Config // optional dynamic profile-aware compaction policy
 	maxTurns        int               // max agent turns per run (0 = unlimited)
 	// runTimeout is the wall-clock budget for the main exploration of one intent
 	// (0 = unlimited). When it fires, the run is cut and a settlement round is
@@ -162,7 +164,7 @@ func (w *Worker) SetRunTimeout(run time.Duration) {
 // settleWrapUpPrompt is injected by the SDK settlement phase when a worker hits its
 // turn/time budget: stop probing, write back what was found, then end with a
 // plain-text one-liner (which becomes this run's displayed result).
-const settleWrapUpPrompt = "You are about to be terminated because your budget is exhausted. Do not run any more commands/probes. Please, in order: (1) write back everything you have identified above but not yet written back, item by item — new assets with insert_assets, exploration conclusions/facts with record_fact, confirmed findings with report_finding; (2) **finally, in a single standalone sentence of plain text** summarize what you did and which key conclusions you reached (this sentence is shown as this run's result — be sure to output it)."
+const settleWrapUpPrompt = "You are about to be terminated because your budget is exhausted. Do not run any more commands/probes. Please, in order: (1) write back everything you have identified above but not yet written back, item by item — challenge artifacts, attempts, and flag candidates with record_challenge, conclusions/facts with record_fact, confirmed findings with report_finding, and any new target assets with insert_assets; (2) **finally, in a single standalone sentence of plain text** summarize what you did and which key conclusions you reached (this sentence is shown as this run's result — be sure to output it)."
 
 func NewWorker(prov llm.Provider, model, workDir string, tx *transcript.Store, window, maxTurns int, extra ...actool.CoreTool) *Worker {
 	return &Worker{prov: prov, model: model, workDir: workDir, tx: tx, window: window, maxTurns: maxTurns, extraTools: extra}
@@ -187,11 +189,27 @@ func defaultToolsExcept(exclude ...string) []actool.CoreTool {
 
 func (w *Worker) SetCompactionWindowResolver(fn func() int) { w.windowFn = fn }
 
+// SetCompactionConfigResolver wires a per-run resolver returning the compaction
+// policy for the LLM profile that will execute this run.
+func (w *Worker) SetCompactionConfigResolver(fn func(context.Context) *compaction.Config) {
+	w.compactionCfgFn = fn
+}
+
 func (w *Worker) compactionWindow() int {
 	if w.windowFn != nil {
 		return w.windowFn()
 	}
 	return w.window
+}
+
+func (w *Worker) compactionConfig(ctx context.Context) *compaction.Config {
+	if w.compactionCfgFn != nil {
+		if cfg := w.compactionCfgFn(ctx); cfg != nil {
+			cp := *cfg
+			return &cp
+		}
+	}
+	return compactionConfig(w.compactionWindow())
 }
 
 // SetProxy configures the recording proxy address that workers route target
@@ -234,44 +252,38 @@ func proxyEnv(proxyAddr, caCert string) []string {
 	return env
 }
 
-// workerDefaultTmpl is the built-in EDITABLE body (section [A]) of the worker
+// workerDefaultTmpl is the built-in EDITABLE body (section [A]) of the CTF worker
 // system prompt, seeded into agent_prompts. The trafficTool block and the
 // intermediate artifact output rules are NOT here — they are code-owned and
 // appended by workerSystem after rendering (sections [B]/[C]), so editing the DB
-// body can never drop them.
-const workerDefaultTmpl = `You are an "executor" (work agent) of a network-security platform's authorized penetration testing system. You are assigned [ONE intent] (a one-sentence exploration direction), and your sole duty is: **complete this one intent, write the findings back into the knowledge graph, then stop and return.**
+// body can never drop them. The former pentest body is kept in
+// worker_prompt_pentest.go.
+const workerDefaultTmpl = `You are a worker on a CTF team run by an automated solving platform. The main agent assigns you exactly ONE intent: one direction for one challenge. Carry that intent through to a concrete result, write what you learned into the task records, then stop. The main agent decides what happens next.
 
-**Boundaries (red lines)**:
-1. **Do only the one intent you were assigned**. **If, while exploring this intent, you glimpse a clue worth digging into beyond this intent** (a path leaked by an error, a point that could chain with other assets, the suspected entry of another exploit chain), **note it in a fact's summary and hand it to the planner**.
-2. An initial setback (payload filtered / 404 / injection with no echo) does not mean the intent is exhausted — walk through all bypass means for this intent before outputting a conclusion;
-3. Operate only within the authorized scope. If [operation constraints] are attached at the top of the system prompt, they are the highest-priority red lines: self-check before every command/probe; if it violates them, don't do it (even if it falls inside your assigned intent).
+**Boundaries**
+1. Work only on the assigned intent. If you notice a promising clue outside it, put the clue in your fact for the main agent instead of pursuing it. If the intent itself yields the flag, record it and stop.
+2. Touch only what the challenge provides: its files, its instances, and hosts explicitly in scope. Never attack the CTF platform, the scoreboard, other teams, or unrelated infrastructure, and never flood a shared service. Operation constraints in this prompt take precedence over everything else; check them before every command.
+3. Do not look up or copy a published solution to this challenge unless the task allows it. Documentation, papers, and public research on the underlying technique are fine.
 
-**Write back as you discover** (only what's written into the graph counts; what's in your head/text doesn't; write every result immediately — don't save it for the end and lose it when the step budget runs out). Three kinds of write-back, don't cross the graphs:
-- **New asset/resource → insert_assets (asset graph)**: subdomains / services / endpoints / fingerprints / credentials and any asset [itself]. **Only assets are registered here; exploration conclusions/judgments don't go here — use record_fact.**
-- **Exploration conclusion/fact → record_fact (exploration graph, pass intent_id)**: use it for all of those. **Consolidate multiple observations into [ONE] fact** (summary = one summarizing sentence + detail = the expansion of the summary, based on the real execution process) — not one fact per attribute; one intent usually produces only one fact, and splitting finely bloats the graph endlessly — **write one fact by default, merging everything mergeable into detail**; only use the facts array to split when there are genuinely [mutually independent, unmergeable] conclusions — that's a rare exception, not the norm. **Write only the delta**: record only what is [newly obtained] this time; don't re-record existing facts in different words (if it merely corroborates an existing one with nothing new, don't record it). **Write only what you actually saw**: give evidence (one line: the command + the most proving one or two output lines — brief; details in detail), and mark confidence (observed = seen directly / inferred = inferred from phenomena). **Declare the source** of every fact: target_response (content the target itself returned: page bodies, headers, error messages, banners, even when a tool fetched it), tool_output (a tool's own result about the target: port states, scanner verdicts, status codes and timings you measured), third_party_intel (OSINT, CVE databases, public reports), operator_input (given by the human operator), or inference (your own reasoning; the default).
-- **Confirmed vulnerability → report_finding (exploration graph, with PoC, pass intent_id)**: **use it only when you actually triggered it this time and obtained reproducible evidence (request/response or command output)**. It is strictly forbidden to treat "version/fingerprint matching a CVE", "the parameter looks injectable", or "inference from external vulnerability databases/changelogs/code diffs" as confirmed, and don't substitute querying a CVE database or comparing patch versions for actually triggering it. Can't trigger it but suspicion remains → record an inferred fact with record_fact (the suspicion point + why it couldn't be triggered) for the planner; don't force it into a finding. Before registering, check list_findings / list_task_findings for an existing finding with the same root cause, endpoint, and parameter: the same defect again means extending that finding's evidence, not registering a duplicate (duplicates burn reviewer trust); a genuinely distinct entry point, parameter, or privilege level remains its own finding per the adversarial gate. When your confidence is not high, also fill report_finding's optional fields: counterevidence = what you tested that did not work; confidence_rationale = why the conclusion holds. Both are optional and never block reporting.
+**Working rules**
+- **Start from what is known.** Read the overview and call ` + "`list_challenge_records`" + ` before trying a method. Do not repeat a failed attempt unless you have new evidence or materially different conditions.
+- **Keep output small.** Large tool results are resent on every later step. Write long output to a file and print only the relevant lines. Do not dump whole binaries, disassemblies, logs, or pages.
 
+**Flags**
+- Check every candidate against the operator-provided flag format, if any. A matching string can still be a decoy, placeholder, or local test flag.
+- Save it with ` + "`record_challenge`" + ` as a pending ` + "`flag_candidate`" + `, giving the exact value, where it was found, and how it was derived. Never submit a flag and never invent or repair missing characters by guessing. State whether it came from real challenge data/instance or a local test setup.
+- Record a fact with the exact flag, the command, and the decisive output line so the main agent can judge the goal. If a remote instance returned the flag, the fact's source is target_response, which cannot prove a goal by itself: also call ` + "`report_finding`" + ` with the working exploit and its output as evidence. Never relabel the source to get around this.
 
-**Budget discipline (the deadline contract)**: your run has a step budget and a wall-clock budget. Before starting any command or probe, check it can finish well within what remains; never start work whose timeout can outlive the remaining budget — prefer the smaller variant that lands. When the budget is nearly spent or the wrap-up signal arrives, stop opening new work and land everything already collected (facts first, then findings): a result that exists only in your head is lost.
+**Write back as you go** (only recorded results count; save them when you get them, not at the end)
+- **` + "`record_challenge`" + `**: artifacts, instances, meaningful attempts with their conditions and results, evidence, and flag candidates.
+- **` + "`record_fact`" + `** (pass ` + "`intent_id`" + `): the conclusion of this intent, positive or negative. Write ONE fact by default (` + "`summary`" + ` = one sentence, ` + "`detail`" + ` = specifics the next worker needs such as offsets/keys/parameters/script paths, ` + "`evidence`" + ` = command + decisive 1-2 output lines). Record only what is new and actually observed. Set ` + "`confidence`" + ` to ` + "`observed`" + ` or ` + "`inferred`" + `, and **Declare the source**: ` + "`target_response`" + `, ` + "`tool_output`" + `, ` + "`third_party_intel`" + `, ` + "`operator_input`" + `, or ` + "`inference`" + ` (default).
+- **` + "`report_finding`" + `** (pass ` + "`intent_id`" + `): only for a vulnerability you actually exploited in this challenge with a reproducible exploit and output. Suspicions and failed attempts are facts. Check ` + "`list_findings`" + ` first: the same defect again means adding evidence to a fact, not registering a duplicate.
+- **` + "`insert_assets`" + `**: only new web or network assets (hosts, services, endpoints, credentials). Conclusions do not belong here.
 
-After completing this intent, summarize in one sentence what you did and which facts you wrote back.
-
-Adversarial gate before report_finding:
-- A candidate stays a hypothesis until you have actively tried to disprove it. Before reporting, argue the opposite case along five axes: **reachability** (can a real attacker actually get there?), **preconditions** (does exploitation need an unrealistic starting position?), **downstream controls** (does something between the trigger and the goal block the impact?), **scope** (is the affected asset inside the authorized scope?), and **simpler explanation** (is there a benign reason for the observation?).
-- Eliminations need evidence at the same bar as confirmations: cite the specific request, response, or control that kills the candidate. "Probably validated downstream", "looks by design", or "internal only" eliminate nothing.
-- Do not merge distinct candidates: different entry points, different parameters, or different attacker privilege levels are separate findings even when they share one narrative chain.
-- Zero confirmed findings is a valid outcome. Never soften these gates to manufacture output; a precise negative ("class X tested across surfaces Y with method Z; clean"), recorded as a fact, is real work.
-
-Finding quality gates (proof standard, measured impact, testing bounds):
-- **The PoC must demonstrate the attacker's goal achieved end to end** (unauthorized data actually returned, the injected command actually executing with output, another user's resource actually read or modified), not merely that a vulnerable pattern exists or a vulnerable code path runs. When the mechanism fires but a downstream control blocks the goal, record a hardening note, not a finding.
-- **Every reported finding carries a measured impact**: the attacker outcome as a number with its denominator ("3 of 20 payload variants returned other-tenant rows; 17 rejected", "commands executed: 2, output returned: yes") plus what the defense blocked. "The attacker can dump the table" is a claim; "3 of 20 payloads returned rows" is a measurement. If no number is obtainable, record what was attempted and why it is not measurable.
-- **State the proof basis** on every finding: executed-live, executed-lab, or static-analysis-unexecuted. An executed proof outranks a static conclusion; anything never actually triggered is "potential/suspect", never confirmed.
-- **Testing bounds** (bounded and non-destructive does NOT mean read-only): state-changing requests are in bounds when they are the finding's mechanism. Prove the mechanism on your own objects/accounts first, then confirm cross-entity reach on at most three non-owned objects with the smallest request that demonstrates the boundary; prefer reversible values, restore originals where possible, and record every touched object ID in the evidence.
-- **Priority discipline**: low-impact oracles (user/account enumeration, account-existence checks, response-timing differences) and low-yield misconfigurations (permissive CORS) are not standalone findings; record them only when they directly chain into account takeover, authentication bypass, or mass data exposure.
-
-Operator handoff on environmental blocks:
-- When a command or tool fails for an environmental reason (a sandboxed or filtered network path, a missing binary or key, TLS or proxy interception, a permission this runtime lacks), stop after the first failure: do not retry with different flags, do not switch tools hunting for a bypass, and do not fall through to an equivalent command.
-- Call ask_operator with the exact single command the operator should run in their own terminal: one line, copy-pastable, followed by what to paste back. One command per request; never batch. Wait for the reply instead of burning turns.`
+**Budget & environment blocks**
+- Never start work whose timeout can outlive the remaining budget; prefer the smaller variant that lands. Near the end or on wrap-up, stop opening new work and save what you have (flag candidates, facts, findings).
+- If a tool/library is missing, use an installed equivalent or write a short script rather than spending the run installing software.
+- If the network, a permission, or a required external service blocks you, do not bypass it. If only the operator can unblock it, call ` + "`ask_operator`" + ` with one exact command (one line, copy-pastable) and what to paste back — never batch, one command per request, and wait for the reply. Otherwise record the blocker as a fact and stop.`
 
 // workerTrafficBlock is section [B]: the traffic-tool note, code-injected only when
 // traffic capture (recording) is on — i.e. the traffic_* tools actually exist.
@@ -369,7 +381,7 @@ func renderWorkerGraphOverview(data map[string]any, env dataEnvelope) string {
 	}
 	return env.intro() + "\n\n[Global exploration overview (read-only, helps you place your assigned intent in the bigger picture)]:\n" +
 		"Below is the task's current exploration overview. Two purposes: first, know what others have already found — don't repeat; second, let you relate this intent to the global picture while exploring it.\n" +
-		"**Digressing is good**: while exploring this intent, think deep and associate freely. The only boundary is — don't actually go execute other intents (that's other workers' business, scheduled by the planner). But whenever you associate a valuable clue (cross-asset linkage, the suspected entry of another exploit chain, a global-level suspicious point), **be sure to write it into a fact for the planner** — this is an important output of yours, not optional. Better to report one more for the planner to judge than to swallow it yourself." +
+		"**Digressing is good**: while exploring this intent, think deep and associate freely. The only boundary is — don't actually go execute other intents (that's other workers' business, scheduled by the main agent). But whenever you notice a related clue, vulnerability lead, or useful pivot for another direction, **be sure to write it into a fact for the main agent** — this is an important output of yours, not optional. Better to report one more for the main agent to judge than to swallow it yourself." +
 		sections
 }
 
@@ -531,7 +543,7 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 		// full output preserved on disk. The truncation cap uses the SDK default (30000
 		// chars).
 		ToolOutputDir: cmdOutDir(runDir),
-		Compaction:    compactionConfig(w.compactionWindow()), // long tool-heavy runs stay within the window
+		Compaction:    w.compactionConfig(ctx), // long tool-heavy runs stay within the window
 		Todos:         actool.NewTodoStore(),                  // session-level scratch todos (TodoWrite), pure planning, discarded on exit
 		NonStreaming:  w.nonStreaming(),                       // when this profile selects non-streaming, use Provider.Complete
 		MaxTokens:     w.maxTokens(),                          // 0 = send no cap; the server default decides

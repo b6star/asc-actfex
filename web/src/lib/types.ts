@@ -864,6 +864,8 @@ export interface TokenTotal {
 
 // Global per-profile token spend from the llm_usage ledger (GET /api/tokens/usage).
 export interface ProfileUsage {
+  profile_id?: number;
+  account_id?: string;
   profile_name: string;
   calls: number;
   tasks: number;
@@ -877,6 +879,8 @@ export interface ProfileUsage {
 
 // One (profile, UTC day) token bucket for the dashboard's daily chart (new source).
 export interface ProfileDayUsage {
+  profile_id?: number;
+  account_id?: string;
   profile_name: string;
   date: string; // YYYY-MM-DD
   input_tokens: number;
@@ -1121,6 +1125,7 @@ export interface LLMProfile {
   user_agent?: string;
   // OpenAI Daybreak access program for ChatGPT OAuth profiles: ""=not sent | "daybreak_blue" | "daybreak_red" | "standard".
   access_program?: string;
+  chatgpt_account_id?: string;
   // This profile's retry overrides (connect / empty response / same-provider safety window). Empty / all zeros = follow the global policy.
   retry?: LLMRetryOverride;
 }
@@ -1534,6 +1539,12 @@ export interface LLMRecordDetail extends LLMRecordItem {
 // One distinct task with its LLM-record count (task picker on the records page).
 export interface LLMTask {
   task_id: string;
+  count: number;
+}
+
+export interface LLMConversation {
+  session_id: string;
+  title: string;
   count: number;
 }
 

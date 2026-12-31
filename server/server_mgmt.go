@@ -1878,6 +1878,10 @@ func (s *Server) pgSaveProfile(w http.ResponseWriter, r *http.Request) {
 	// names its output-cap field itself. Canonicalize the base URL so an empty value
 	// never reaches the provider.
 	if p.Format == "chatgpt" {
+		if p.ChatGPTAccountID != "" && s.chatGPTCheck.accountStore(p.ChatGPTAccountID) == nil {
+			writeErr(w, 400, "Select a valid ChatGPT account.")
+			return
+		}
 		p.APIKey = ""
 		p.MaxTokensField = ""
 		if strings.TrimSpace(p.BaseURL) == "" {

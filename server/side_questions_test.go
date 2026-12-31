@@ -224,6 +224,65 @@ func waitSide(t *testing.T, d *db.DB, id, status string) *sidequestion.Exchange 
 	return nil
 }
 
+func TestSideUsesCurrentProfileWithoutReplacingContextSnapshot(t *testing.T) {
+	f := newSideHTTPFixture(t)
+	parent, path := f.conversation(t)
+	original := f.checkpoint(t, parent)
+	profile := &db.LLMProfile{Name: "side-current-model", Format: "openai", BaseURL: "http://fixture.invalid", APIKey: "test-only", Model: "chosen-model", Streaming: true}
+	id, err := f.m.pg.SaveProfile(profile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	previous, err := f.m.pg.ActiveProfile()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if previous != nil {
+			_ = f.m.pg.SetActiveProfile(previous.ID)
+		}
+		_ = f.m.pg.DeleteProfile(id)
+	})
+	cfg, ok := f.s.loadProfileConfig(id)
+	if !ok {
+		t.Fatal("selected profile unavailable")
+	}
+	f.s.provByProfile = map[int64]*provEntry{id: {prov: f.provider, cfg: cfg}}
+	if err := f.m.pg.SetActiveProfile(id); err != nil {
+		t.Fatal(err)
+	}
+	e := decodeSide(t, f.call(t, "POST", path, map[string]string{"question": "use the current model", "client_request_id": "current"}, 202))
+	if e.Model.ProfileID != id || e.Model.Model != "chosen-model" {
+		t.Fatalf("side answer used checkpoint model: %+v", e.Model)
+	}
+	select {
+	case request := <-f.provider.started:
+		if !strings.Contains(request.Messages[0].Text(), "main context marker") {
+			t.Fatal("main context was lost")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("selected provider was not called")
+	}
+	close(f.provider.release)
+	waitSide(t, f.m.pg, e.ID, "completed")
+	if previous != nil {
+		if err := f.m.pg.SetActiveProfile(previous.ID); err != nil {
+			t.Fatal(err)
+		}
+	} else if _, err := f.m.pg.Exec(`UPDATE llm_profiles SET is_default=false WHERE id=$1`, id); err != nil {
+		t.Fatal(err)
+	}
+	explicit := decodeSide(t, f.call(t, "POST", path, map[string]any{"question": "use the chosen model", "client_request_id": "explicit", "profile_id": id}, 202))
+	if explicit.Model.ProfileID != id {
+		t.Fatalf("explicit side model was ignored: %+v", explicit.Model)
+	}
+	waitSide(t, f.m.pg, explicit.ID, "completed")
+	saved, err := f.m.pg.SideSnapshot(t.Context(), parent.Key())
+	if err != nil || saved == nil || saved.Model.Model != original.Model.Model {
+		t.Fatalf("answer replaced context snapshot: %v, %+v", err, saved)
+	}
+}
+
 func TestSideHTTPBusyIsolationClearAndReconnect(t *testing.T) {
 	f := newSideHTTPFixture(t)
 	p, path := f.conversation(t)
@@ -300,7 +359,10 @@ func TestSideHTTPBusyIsolationClearAndReconnect(t *testing.T) {
 	f.s.llmCfg.Model = "changed"
 	f.s.cfgMu.Unlock()
 	f.call(t, "GET", path, nil, 200)
-	f.call(t, "POST", path, map[string]string{"question": "changed config", "client_request_id": "new"}, 409)
+	changed := decodeSide(t, f.call(t, "POST", path, map[string]string{"question": "changed config", "client_request_id": "new"}, 202))
+	if changed.Model.Model != "changed" {
+		t.Fatalf("side did not use current config: %+v", changed.Model)
+	}
 }
 
 func TestSideHTTPGlobalLimitTaskWorkerAndDeletion(t *testing.T) {
