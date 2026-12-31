@@ -336,6 +336,10 @@ func (p *toolCallProvider) Complete(ctx context.Context, req llm.CompletionReque
 // the conversation's scope reaches the tool.
 func TestSpawnTaskSeesCallerScopeThroughHarness(t *testing.T) {
 	g := newGateServer(t)
+	if _, err := g.m.pg.Exec(`INSERT INTO agents(key, name, role, builtin, enabled) VALUES ('auto', 'Auto', 'assistant', false, true) ON CONFLICT (key) DO NOTHING`); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _, _ = g.m.pg.Exec(`DELETE FROM agents WHERE key='auto' AND NOT builtin`) })
 	for _, gate := range []bool{true, false} {
 		t.Run(fmt.Sprintf("conversation gate %v", gate), func(t *testing.T) {
 			desc := fmt.Sprintf("harness child %v %d", gate, time.Now().UnixNano())
@@ -474,11 +478,11 @@ func TestConversationTargetGateOverHTTP(t *testing.T) {
 		return int64(id)
 	}
 
-	plain := create(`{"agent_key":"auto","title":"gate off"}`)
+	plain := create(`{"agent_key":"mainagent","title":"gate off"}`)
 	if scope := turnScope(plain); scope.Enabled() {
 		t.Fatal("a conversation created without the flag runs with the gate on")
 	}
-	gated := create(`{"agent_key":"auto","title":"gate on","target_gate":true}`)
+	gated := create(`{"agent_key":"mainagent","title":"gate on","target_gate":true}`)
 	scope := turnScope(gated)
 	if !scope.Enabled() || scope.Interceptor != g.m.interceptor {
 		t.Fatalf("gated conversation: enabled=%v, want the gate on and the manager's interceptor", scope.Enabled())

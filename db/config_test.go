@@ -102,20 +102,20 @@ func TestConfigStores(t *testing.T) {
 	}
 
 	// agents seeded; prompt versioning
-	ag, err := d.GetAgentByKey("planner")
+	ag, err := d.GetAgentByKey("mainagent")
 	if err != nil || ag == nil {
-		t.Fatalf("planner agent: %v", err)
+		t.Fatalf("mainagent agent: %v", err)
 	}
-	v1, err := d.SavePrompt(ag.ID, "You are the planner {{.Goal}}", "init", "test")
+	v1, err := d.SavePrompt(ag.ID, "You are the mainagent {{.Goal}}", "init", "test")
 	if err != nil {
 		t.Fatal(err)
 	}
-	v2, _ := d.SavePrompt(ag.ID, "You are the planner v2 {{.Goal}} {{.Scope}}", "edit", "test")
+	v2, _ := d.SavePrompt(ag.ID, "You are the mainagent v2 {{.Goal}} {{.Scope}}", "edit", "test")
 	if v2 != v1+1 {
 		t.Fatalf("version should increment: %d -> %d", v1, v2)
 	}
 	cur, _ := d.CurrentPrompt(ag.ID)
-	if cur != "You are the planner v2 {{.Goal}} {{.Scope}}" {
+	if cur != "You are the mainagent v2 {{.Goal}} {{.Scope}}" {
 		t.Fatalf("current prompt wrong: %q", cur)
 	}
 	vers, _ := d.ListPromptVersions(ag.ID)
@@ -123,9 +123,9 @@ func TestConfigStores(t *testing.T) {
 		t.Fatalf("want >=2 versions, got %d", len(vers))
 	}
 	pv, _ := d.PromptVars(ag.ID)
-	// planner must have at least the seeded catalog vars (Goal, AssetSummary)
+	// mainagent must have at least the seeded catalog vars (Goal, AssetSummary, FindingsSummary)
 	if len(pv) < 2 {
-		t.Fatalf("planner catalog want >=2 vars, got %d", len(pv))
+		t.Fatalf("mainagent catalog want >=2 vars, got %d", len(pv))
 	}
 	d.Exec(`DELETE FROM agent_prompts WHERE agent_id=$1`, ag.ID)
 	d.Exec(`UPDATE agents SET current_prompt_id=NULL WHERE id=$1`, ag.ID)

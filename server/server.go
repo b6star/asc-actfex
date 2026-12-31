@@ -671,6 +671,9 @@ func (s *Server) providerForProfile(id int64) (llm.Provider, agent.Config, bool)
 	if e := s.provByProfile[id]; e != nil { // lost the race → keep the winner
 		prov, cfg = e.prov, e.cfg
 	} else {
+		if s.provByProfile == nil {
+			s.provByProfile = map[int64]*provEntry{}
+		}
 		s.provByProfile[id] = &provEntry{prov: prov, cfg: cfg}
 		log.Printf("[engine] built provider for LLM profile %d (%s / %s)", id, cfg.Provider(), cfg.Model)
 	}

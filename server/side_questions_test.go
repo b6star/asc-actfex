@@ -144,6 +144,17 @@ func newSideHTTPFixture(t *testing.T) *sideHTTPFixture {
 	if err != nil {
 		t.Skipf("postgres unavailable (%v) — skipping", err)
 	}
+	prevActive, err := m.pg.ActiveProfile()
+	if err != nil {
+		m.Close()
+		t.Fatal(err)
+	}
+	if prevActive != nil {
+		if _, err := m.pg.Exec(`UPDATE llm_profiles SET is_default=false WHERE is_default`); err != nil {
+			m.Close()
+			t.Fatal(err)
+		}
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	s := &Server{m: m, engine: NewEngine(m), ctx: ctx, jwtKey: []byte("btw-test-signing-key-only"), chatBusy: map[string]bool{}}
 	s.initSideQuestions()
@@ -166,6 +177,9 @@ func newSideHTTPFixture(t *testing.T) *sideHTTPFixture {
 		}
 		<-s.side.done
 		s.flushSideSnapshots()
+		if prevActive != nil {
+			_ = m.pg.SetActiveProfile(prevActive.ID)
+		}
 		m.Close()
 	})
 	return f

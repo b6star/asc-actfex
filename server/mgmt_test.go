@@ -47,32 +47,32 @@ func TestMgmtAPI(t *testing.T) {
 	if code != 200 {
 		t.Fatalf("GET agents: %d", code)
 	}
-	if ags, _ := out["agents"].([]any); len(ags) < 5 {
-		t.Fatalf("want >=5 agents (seeded builtins), got %d", len(ags))
+	if ags, _ := out["agents"].([]any); len(ags) < 3 {
+		t.Fatalf("want >=3 agents (seeded builtins), got %d", len(ags))
 	}
 
 	// invalid template var → 400 (catalog whitelist)
-	code, out = do("PUT", "/api/agents/planner/prompt", map[string]string{"template": "hi {{.Nope}}"})
+	code, out = do("PUT", "/api/agents/mainagent/prompt", map[string]string{"template": "hi {{.Nope}}"})
 	if code != 400 {
 		t.Fatalf("bad var should be 400, got %d (%v)", code, out)
 	}
 
 	// valid template using seeded catalog vars → 200
-	code, _ = do("PUT", "/api/agents/planner/prompt", map[string]string{"template": "You are the planner. Goal: {{.Goal}}, summary {{.AssetSummary}}"})
+	code, _ = do("PUT", "/api/agents/mainagent/prompt", map[string]string{"template": "You are the mainagent. Goal: {{.Goal}}, summary {{.AssetSummary}}"})
 	if code != 200 {
 		t.Fatalf("valid prompt save: %d", code)
 	}
 
 	// preview renders with catalog examples
-	code, out = do("POST", "/api/agents/planner/prompt/preview", map[string]any{})
+	code, out = do("POST", "/api/agents/mainagent/prompt/preview", map[string]any{})
 	if code != 200 {
 		t.Fatalf("preview: %d", code)
 	}
-	if rendered, _ := out["rendered"].(string); rendered == "" || rendered == "You are the planner. Goal: {{.Goal}}, summary {{.AssetSummary}}" {
+	if rendered, _ := out["rendered"].(string); rendered == "" || rendered == "You are the mainagent. Goal: {{.Goal}}, summary {{.AssetSummary}}" {
 		t.Fatalf("preview did not substitute: %q", out["rendered"])
 	}
 
-	// mcp create → visible to planner → resource-side sees planner → delete clears it
+	// mcp create → visible to mainagent → resource-side sees mainagent → delete clears it
 	// Remove any leftover from prior run to keep the test idempotent.
 	m.pg.Exec(`DELETE FROM mcp_servers WHERE name = 't-itest'`)
 	code, out = do("POST", "/api/mcp", map[string]any{"name": "t-itest", "transport": "stdio", "command": "x", "enabled": true})
@@ -81,8 +81,8 @@ func TestMgmtAPI(t *testing.T) {
 	}
 	mid := int64(out["id"].(float64))
 
-	ag, _ := m.pg.GetAgentByKey("planner")
-	code, _ = do("PUT", "/api/agents/planner/visibility", map[string]any{"mcp": []int64{mid}, "skill": []int64{}})
+	ag, _ := m.pg.GetAgentByKey("mainagent")
+	code, _ = do("PUT", "/api/agents/mainagent/visibility", map[string]any{"mcp": []int64{mid}, "skill": []int64{}})
 	if code != 200 {
 		t.Fatalf("set visibility: %d", code)
 	}
@@ -91,7 +91,7 @@ func TestMgmtAPI(t *testing.T) {
 		t.Fatalf("resource visibility: %d", code)
 	}
 	if agents, _ := out["agents"].([]any); len(agents) != 1 || agents[0].(string) != itoaTest(ag.ID) {
-		t.Fatalf("resource-side should list planner, got %v", out["agents"])
+		t.Fatalf("resource-side should list mainagent, got %v", out["agents"])
 	}
 
 	// cleanup

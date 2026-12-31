@@ -80,23 +80,23 @@ func TestOpenSeed(t *testing.T) {
 		t.Fatalf("want %d builtin agents, got %d", wantAgents, agents)
 	}
 
-	// planner should have at least its seeded catalog vars
-	wantPlannerVars := 0
+	// mainagent should have at least its seeded catalog vars
+	wantMainVars := 0
 	for _, a := range builtinAgents {
-		if a.key == "planner" {
-			wantPlannerVars = len(a.vars)
+		if a.key == "mainagent" {
+			wantMainVars = len(a.vars)
 			break
 		}
 	}
-	var plannerVars int
+	var mainVars int
 	if err := d.QueryRow(`
 SELECT count(*) FROM agent_prompt_vars v
 JOIN agents a ON a.id = v.agent_id
-WHERE a.key = 'planner'`).Scan(&plannerVars); err != nil {
+WHERE a.key = 'mainagent'`).Scan(&mainVars); err != nil {
 		t.Fatal(err)
 	}
-	if plannerVars < wantPlannerVars {
-		t.Fatalf("want at least %d planner vars, got %d", wantPlannerVars, plannerVars)
+	if mainVars < wantMainVars {
+		t.Fatalf("want at least %d mainagent vars, got %d", wantMainVars, mainVars)
 	}
 
 	// re-open must be idempotent (no duplicate agents)
